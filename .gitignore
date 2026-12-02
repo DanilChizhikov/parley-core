@@ -43,6 +43,8 @@ ScaffoldingReadMe.txt
 ~$*
 *~
 CodeCoverage/
+.local
+.agents
 
 # MSBuild Binary and Structured Log
 *.binlog
