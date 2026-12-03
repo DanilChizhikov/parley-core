@@ -10,6 +10,7 @@ namespace Parley.Core.Codex
         private readonly CodexRpc _rpc;
         private readonly IAgentSink _sink;
         private readonly CodexEventMapper _mapper;
+        private readonly CodexPendingApprovals _approvals = new();
         private readonly TaskCompletionSource<Exception> _dispatchFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task _dispatch = Task.CompletedTask;
         private string? _turnId;
@@ -73,7 +74,24 @@ namespace Parley.Core.Codex
                         continue;
                     }
 
-                    var dispatch = new DispatchMessage(method, message, parameters);
+                    if (_terminal is not null)
+                    {
+                        continue;
+                    }
+
+                    if (method == "serverRequest/resolved")
+                    {
+                        var resolved = CodexRpc.ReadId(parameters["requestId"]);
+                        if (resolved is not null)
+                        {
+                            _approvals.Resolve(resolved);
+                        }
+
+                        continue;
+                    }
+
+                    var approvalToken = request is null ? CancellationToken.None : _approvals.Track(request);
+                    var dispatch = new DispatchMessage(method, message, parameters) { ApprovalToken = approvalToken };
                     _dispatch = DispatchAsync(_dispatch, dispatch, scope);
                 }
 
@@ -97,6 +115,7 @@ namespace Parley.Core.Codex
             finally
             {
                 lifetime.Cancel();
+                _approvals.Dispose();
                 CodexAwait.Observe(_dispatch);
             }
         }
@@ -144,6 +163,8 @@ namespace Parley.Core.Codex
 
             var turn = parameters["turn"] as JObject;
             _terminal = (string?)turn?["status"] ?? "unknown";
+            _rpc.MarkTerminal();
+            _approvals.Dispose();
             var error = turn?["error"] as JObject;
             var info = error?["codexErrorInfo"];
             var type = info?.Type == JTokenType.String ? (string?)info : (info as JObject)?.First?.Path;
@@ -180,19 +201,39 @@ namespace Parley.Core.Codex
 
         private async Task RespondToApprovalAsync(DispatchMessage dispatch, DispatchScope scope)
         {
+            using var approvalScope = CancellationTokenSource.CreateLinkedTokenSource(scope.Token, dispatch.ApprovalToken);
+            var token = approvalScope.Token;
+            if (dispatch.ApprovalToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try
+            {
+                var decision = await DecideAsync(dispatch, scope.Mode, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                var response = CodexApprovals.Response(dispatch.Message, dispatch.Parameters, decision);
+                await _rpc.SendAsync(response, scope.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (dispatch.ApprovalToken.IsCancellationRequested && !scope.Token.IsCancellationRequested)
+            {
+            }
+        }
+
+        private async Task<ApprovalDecision> DecideAsync(DispatchMessage dispatch, PermissionMode mode, CancellationToken token)
+        {
             var decision = new ApprovalDecision(false);
-            if (CodexApprovals.CanApprove(dispatch.Method, scope.Mode))
+            if (CodexApprovals.CanApprove(dispatch.Method, mode))
             {
                 var itemId = (string?)dispatch.Parameters["itemId"];
                 var item = _mapper.FindItem(itemId);
                 var call = CodexApprovals.ToCall(dispatch.Message, dispatch.Parameters, item);
-                var approval = _sink.RequestApprovalAsync(call, scope.Token).AsTask();
-                await CodexAwait.WithCancellationAsync(approval, scope.Token).ConfigureAwait(false);
+                var approval = _sink.RequestApprovalAsync(call, token).AsTask();
+                await CodexAwait.WithCancellationAsync(approval, token).ConfigureAwait(false);
                 decision = await approval.ConfigureAwait(false);
             }
 
-            var response = CodexApprovals.Response(dispatch.Message, dispatch.Parameters, decision);
-            await _rpc.SendAsync(response, scope.Token).ConfigureAwait(false);
+            return decision;
         }
 
         private async Task InterruptAsync(string threadId)
@@ -253,7 +294,10 @@ namespace Parley.Core.Codex
             }
         }
 
-        private sealed record DispatchMessage(string Method, JObject Message, JObject Parameters);
+        private sealed record DispatchMessage(string Method, JObject Message, JObject Parameters)
+        {
+            public CancellationToken ApprovalToken { get; init; }
+        }
         private sealed record DispatchScope(PermissionMode Mode, CancellationToken Token);
     }
 }

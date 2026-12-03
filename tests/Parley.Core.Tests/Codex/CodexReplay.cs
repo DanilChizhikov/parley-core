@@ -12,7 +12,7 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
 
     public CodexReplay()
     {
-        StandardInput = new ReplayInput(_clientLines.Writer);
+        StandardInput = new ReplayInput(_clientLines.Writer, CloseInput);
     }
 
     public Stream StandardInput { get; }
@@ -22,6 +22,7 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
     public bool Terminated { get; private set; }
     public bool Disposed { get; private set; }
     public bool ErrorDrained { get; private set; }
+    public bool InputClosed { get; private set; }
 
     public static string[] Load(string scenario)
     {
@@ -75,7 +76,13 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
         return ValueTask.CompletedTask;
     }
 
-    private sealed class ReplayInput(ChannelWriter<string> lines) : MemoryStream
+    private void CloseInput()
+    {
+        InputClosed = true;
+        Exit(0);
+    }
+
+    private sealed class ReplayInput(ChannelWriter<string> lines, Action close) : MemoryStream
     {
         private readonly StringBuilder _line = new();
 
@@ -103,6 +110,15 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
         {
             var bytes = new ReadOnlyMemory<byte>(buffer, offset, count);
             return WriteAsync(bytes, cancellationToken).AsTask();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                close();
+            }
         }
     }
 

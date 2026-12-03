@@ -23,7 +23,7 @@ namespace Parley.Core.Codex
         public static ToolCall ToCall(JObject message, JObject parameters, JObject? item)
         {
             var method = (string?)message["method"];
-            var id = message["id"]!.ToString(Formatting.None);
+            var id = CodexRpc.RequestKey(message["id"]!);
             var name = method switch
             {
                 Command => "Bash",

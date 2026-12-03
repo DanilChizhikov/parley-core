@@ -51,7 +51,8 @@ public sealed class CodexBackendTests
         CollectionAssert.AreEqual(new[] { "Hello ", "world" }, events.OfType<TextDelta>().Select(delta => delta.Text).ToArray());
         Assert.IsTrue(events.Contains(new UsageReported(12, 3)));
         Assert.IsTrue(events.Contains(new ToolCompleted("cmd-example", "/example")));
-        Assert.IsTrue(process.Terminated);
+        Assert.IsFalse(process.Terminated);
+        Assert.IsTrue(process.InputClosed);
         Assert.IsTrue(process.Disposed);
         Assert.IsTrue(process.ErrorDrained);
     }
@@ -133,6 +134,57 @@ public sealed class CodexBackendTests
         process.Exit(2);
         var finished = await running;
         Assert.AreEqual("codex_process_exited", finished.ErrorCode);
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    public async Task NativeResolutionClearsBlockingHostDecisionBeforeTerminalEvent()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("resolved");
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[4]);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+        process.Send(lines[5]);
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        process.Send(lines[8]);
+        var finished = await running.WaitAsync(token);
+        var settled = host.Events.OfType<ApprovalSettled>().Single();
+        Assert.AreEqual(ApprovalOutcome.Cancelled, settled.Outcome);
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+    }
+
+    [TestMethod]
+    public async Task CancellationTerminatesProcessWhenInterruptHasNoTerminalNotification()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource();
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("interrupted");
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, cancellation.Token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        cancellation.Cancel();
+        await ExpectMethodAsync(process, "turn/interrupt", token);
+        process.Send(lines[5]);
+        var finished = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Cancelled, finished.Status);
+        Assert.IsTrue(process.Terminated);
         Assert.IsTrue(process.Disposed);
     }
 
@@ -255,12 +307,18 @@ public sealed class CodexBackendTests
     {
         public List<SessionEvent> Events { get; } = [];
         public TaskCompletionSource ApprovalStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource TextReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<ApprovalDecision> Approval { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool HoldFirstApproval { get; init; }
 
         public ValueTask PublishAsync(SessionEvent message)
         {
             Events.Add(message);
+            if (message is BackendEventReceived { Event: TextDelta })
+            {
+                TextReceived.TrySetResult();
+            }
+
             return ValueTask.CompletedTask;
         }
 

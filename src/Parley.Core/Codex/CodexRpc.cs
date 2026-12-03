@@ -17,6 +17,7 @@ namespace Parley.Core.Codex
         private Task<string?>? _pendingRead;
         private int _requestId;
         private bool _writeInterrupted;
+        private bool _terminalReceived;
 
         public CodexRpc(IRunningProcess process)
         {
@@ -127,10 +128,13 @@ namespace Parley.Core.Codex
 
         public async ValueTask DisposeAsync()
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             try
             {
-                await _process.TerminateAsync(deadline.Token).ConfigureAwait(false);
+                if (!_terminalReceived || !await TryCloseAsync().ConfigureAwait(false))
+                {
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await _process.TerminateAsync(deadline.Token).ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -150,10 +154,24 @@ namespace Parley.Core.Codex
             }
         }
 
+        public void MarkTerminal()
+        {
+            _terminalReceived = true;
+        }
+
         public static JToken? Id(JObject message)
         {
-            var id = message["id"];
+            return ReadId(message["id"]);
+        }
+
+        public static JToken? ReadId(JToken? id)
+        {
             return id?.Type is JTokenType.String or JTokenType.Integer ? id : null;
+        }
+
+        public static string RequestKey(JToken id)
+        {
+            return id.ToString(Formatting.None);
         }
 
         public static bool MatchesResponse(JObject message, int id)
@@ -170,6 +188,25 @@ namespace Parley.Core.Codex
             }
 
             return result;
+        }
+
+        private async Task<bool> TryCloseAsync()
+        {
+            using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            try
+            {
+                _process.StandardInput.Dispose();
+                await _process.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (grace.IsCancellationRequested)
+            {
+                return false;
+            }
+            catch (IOException)
+            {
+                return false;
+            }
         }
 
         private static AgentBackendException Exited()
