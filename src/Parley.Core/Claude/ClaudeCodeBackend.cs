@@ -1,0 +1,203 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
+
+namespace Parley.Core.Claude
+{
+    public sealed class ClaudeCodeBackend : IAgentBackend
+    {
+        private readonly IProcessRunner _processRunner;
+        private readonly ClaudeOptions _options;
+        private readonly ISecretStore? _secrets;
+        private ClaudeTransport? _transport;
+        private SessionContext? _context;
+        private PermissionMode _mode;
+        private string? _sessionId;
+
+        public ClaudeCodeBackend(IProcessRunner processRunner, ClaudeOptions options, ISecretStore? secrets = null)
+        {
+            _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
+            _options = options ?? throw new ArgumentNullException(nameof(options));
+            _secrets = secrets;
+        }
+
+        public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var mode = ToNativeMode(request.Mode);
+            var dispatched = false;
+            try
+            {
+                if (!CanReuse(request))
+                {
+                    var sameSession = IsSameSession(request.Session);
+                    var resume = request.Session.BackendSessionId ?? (sameSession ? _sessionId : null);
+                    await StopAsync().ConfigureAwait(false);
+                    _sessionId = resume;
+                    _transport = await StartAsync(request, mode, cancellationToken).ConfigureAwait(false);
+                    _context = request.Session;
+                    _mode = request.Mode;
+                    await InitializeAsync(_transport, cancellationToken).ConfigureAwait(false);
+                }
+
+                var transport = _transport!;
+                var user = ClaudeWire.UserMessage(request.Prompt, _sessionId);
+                var turn = new ClaudeTurn(transport, sink, _options.ToolBridge);
+                cancellationToken.ThrowIfCancellationRequested();
+                dispatched = true;
+                await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
+                var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
+                _sessionId = (string?)result["session_id"] ?? _sessionId;
+                ThrowIfFailed(result);
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    if (dispatched && _transport is { } transport)
+                    {
+                        await transport.InterruptAsync().ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    await StopAsync().ConfigureAwait(false);
+                }
+
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch
+            {
+                await StopAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        public ValueTask DisposeAsync() => StopAsync();
+
+        private bool IsSameSession(SessionContext session) =>
+            _context is { } previous && session.Id == previous.Id && session.WorkingDirectory == previous.WorkingDirectory;
+
+        private bool CanReuse(TurnRequest request) =>
+            _transport is not null && request.Mode == _mode && IsSameSession(request.Session) &&
+            (request.Session.BackendSessionId is null || request.Session.BackendSessionId == _sessionId ||
+                request.Session.BackendSessionId == _context?.BackendSessionId);
+
+        private async Task<ClaudeTransport> StartAsync(TurnRequest turn, string mode, CancellationToken token)
+        {
+            var profile = _options.Authentication ?? new ClaudeAuthProfile();
+            var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
+            var arguments = BuildArguments(mode, auth.Settings);
+            var request = new ProcessRequest(_options.Executable, arguments, turn.Session.WorkingDirectory);
+            request = request.WithEnvironment(auth.Variables);
+            var running = await _processRunner.StartAsync(request, token).ConfigureAwait(false);
+            return new ClaudeTransport(running);
+        }
+
+        private List<string> BuildArguments(string mode, JObject settings)
+        {
+            var config = SdkMcpBridge.Configuration(_options.ToolBridge);
+            var json = ClaudeWire.Serialize(config);
+            var arguments = new List<string>
+            {
+                "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
+                "--permission-mode", mode, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", json,
+                "--disable-slash-commands"
+            };
+
+            settings["disableAllHooks"] = true;
+            if (_options.RequestApprovalForTools is { Count: > 0 } tools)
+            {
+                var ask = new JArray();
+                for (var i = 0; i < tools.Count; i++)
+                {
+                    ask.Add(tools[i]);
+                }
+
+                settings["permissions"] = new JObject { ["ask"] = ask };
+            }
+
+            var settingsJson = ClaudeWire.Serialize(settings);
+            AddOption(arguments, "--settings", settingsJson);
+            AddOption(arguments, "--resume", _sessionId);
+            AddOption(arguments, "--model", _options.Model);
+            AddOption(arguments, "--effort", _options.Effort);
+            AddOption(arguments, "--tools", _options.ToolNames);
+            return arguments;
+        }
+
+        private static void AddOption(List<string> arguments, string name, string? value)
+        {
+            if (value is not null)
+            {
+                arguments.Add($"{name}={value}");
+            }
+        }
+
+        private async Task InitializeAsync(ClaudeTransport transport, CancellationToken token)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(60));
+            var id = Guid.NewGuid().ToString("N");
+            var body = new JObject { ["subtype"] = "initialize", ["hooks"] = null };
+            var request = ClaudeWire.Request(id, body);
+            try
+            {
+                await transport.WriteAsync(request, deadline.Token).ConfigureAwait(false);
+                while (true)
+                {
+                    var message = await transport.ReadAsync(deadline.Token).ConfigureAwait(false);
+                    switch ((string?)message["type"])
+                    {
+                        case "control_response" when message["response"] is JObject reply && (string?)reply["request_id"] == id:
+                            if ((string?)reply["subtype"] == "success")
+                            {
+                                return;
+                            }
+
+                            throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
+                        case "control_request" when (string?)message["request_id"] is { } controlId:
+                            var bridgeReply = await SdkMcpBridge.InitializeAsync(message, _options.ToolBridge, deadline.Token)
+                                .ConfigureAwait(false);
+                            var response = bridgeReply ?? ClaudeWire.Error(controlId);
+                            await transport.WriteAsync(response, deadline.Token).ConfigureAwait(false);
+                            break;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new AgentBackendException("claude_initialize_timeout", "Claude did not initialize before the deadline.");
+            }
+        }
+
+        private async ValueTask StopAsync()
+        {
+            var transport = _transport;
+            _transport = null;
+            if (transport is not null)
+            {
+                await transport.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        private static string ToNativeMode(PermissionMode mode) => mode switch
+        {
+            PermissionMode.Manual => "default",
+            PermissionMode.AcceptEdits => "acceptEdits",
+            PermissionMode.Plan => "plan",
+            _ => throw new AgentBackendException("unsupported_permission_mode", "This Claude permission mode is unavailable.")
+        };
+
+        private static void ThrowIfFailed(JObject result)
+        {
+            if ((bool?)result["is_error"] == true || ((string?)result["subtype"])?.StartsWith("error", StringComparison.Ordinal) == true)
+            {
+                throw new AgentBackendException("claude_turn_failed", "Claude reported an unsuccessful result.");
+            }
+        }
+    }
+}
