@@ -127,6 +127,46 @@ public sealed class ClaudeCodeTests
         runner.Request.Arguments.Should().NotContain(item => item.Contains("replay-value"));
     }
 
+    [TestMethod]
+    [DataRow(PermissionMode.Plan, 0)]
+    [DataRow(PermissionMode.Manual, 1)]
+    public async Task ControlRequestsRespectPermissionMode(PermissionMode mode, int expectedInvocations)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        var host = new ReplayHost { Approve = true };
+        var bridge = new ReplayToolBridge();
+        var options = new ClaudeOptions("claude") { ToolBridge = bridge };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context, mode);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        bridge.Invocations.Should().Be(expectedInvocations);
+        runner.Process.McpWasError.Should().Be(mode == PermissionMode.Plan);
+        var expectedPermission = mode == PermissionMode.Plan ? "deny" : "allow";
+        runner.Process.Permission.Should().Be(expectedPermission);
+        host.Events.OfType<ApprovalRequested>().Should().HaveCount(expectedInvocations * 2);
+    }
+
+    private sealed class ReplayToolBridge : IClaudeToolBridge
+    {
+        public IReadOnlyList<ClaudeHostTool> Tools { get; } =
+            [new ClaudeHostTool("test", "Run a replay tool.", """{"type":"object"}""")];
+
+        public int Invocations { get; private set; }
+
+        public ValueTask<string> InvokeAsync(ToolCall call, CancellationToken cancellationToken)
+        {
+            Invocations++;
+            return ValueTask.FromResult("Tool result.");
+        }
+    }
+
     private sealed class ReplaySecretStore : ISecretStore
     {
         public string? Key { get; private set; }
@@ -148,6 +188,8 @@ public sealed class ClaudeCodeTests
     {
         public bool WaitForDecision { get; init; }
 
+        public bool Approve { get; init; }
+
         public List<SessionEvent> Events { get; } = [];
 
         public TaskCompletionSource Approval { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -166,7 +208,7 @@ public sealed class ClaudeCodeTests
                 await Task.Delay(Timeout.Infinite, cancellationToken);
             }
 
-            return new ApprovalDecision(false);
+            return new ApprovalDecision(Approve);
         }
     }
 
@@ -194,6 +236,12 @@ public sealed class ClaudeCodeTests
         public bool Interrupted { get; private set; }
 
         public bool Disposed { get; private set; }
+
+        public bool CheckToolPolicy { get; set; }
+
+        public bool? McpWasError { get; private set; }
+
+        public string? Permission { get; private set; }
 
         public Stream StandardInput { get; }
 
@@ -247,7 +295,28 @@ public sealed class ClaudeCodeTests
             }
             else if ((string?)command["type"] == "user")
             {
-                SendFixture(0, 5);
+                if (CheckToolPolicy)
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"mcp","request":{"subtype":"mcp_message","server_name":"parley","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test","arguments":{}}}}}
+                        """);
+                }
+                else
+                {
+                    SendFixture(0, 5);
+                }
+            }
+            else if ((string?)command["response"]?["request_id"] == "mcp")
+            {
+                McpWasError = (bool?)command["response"]?["response"]?["mcp_response"]?["result"]?["isError"];
+                _output.Send("""
+                    {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
+                    """);
+            }
+            else if ((string?)command["response"]?["request_id"] == "policy")
+            {
+                Permission = (string?)command["response"]?["response"]?["behavior"];
+                _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
             }
             else if ((string?)command["response"]?["response"]?["behavior"] == "deny")
             {

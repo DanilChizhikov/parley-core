@@ -10,11 +10,13 @@ namespace Parley.Core.Claude
         private const string Server = "parley";
         private readonly IClaudeToolBridge? _host;
         private readonly IAgentSink? _sink;
+        private readonly PermissionMode _mode;
 
-        internal SdkMcpBridge(IClaudeToolBridge? host, IAgentSink? sink)
+        internal SdkMcpBridge(IClaudeToolBridge? host, IAgentSink? sink, PermissionMode mode)
         {
             _host = host;
             _sink = sink;
+            _mode = mode;
         }
 
         internal static JObject Configuration(IClaudeToolBridge? host)
@@ -36,7 +38,7 @@ namespace Parley.Core.Claude
                 return null;
             }
 
-            var bridge = new SdkMcpBridge(host, null);
+            var bridge = new SdkMcpBridge(host, null, PermissionMode.Plan);
             var result = await bridge.HandleAsync(request, token).ConfigureAwait(false);
             return ClaudeWire.Reply(id, result);
         }
@@ -97,6 +99,11 @@ namespace Parley.Core.Claude
 
         private async Task<JObject> InvokeAsync(JObject parameters, CancellationToken token)
         {
+            if (_mode == PermissionMode.Plan)
+            {
+                return Result("Host tools are disabled in Plan mode.", true);
+            }
+
             var name = (string?)parameters["name"];
             if (name is null || !IsRegistered(name))
             {

@@ -44,7 +44,8 @@ namespace Parley.Core.Claude
 
                 var transport = _transport!;
                 var user = ClaudeWire.UserMessage(request.Prompt, _sessionId);
-                var turn = new ClaudeTurn(transport, sink, _options.ToolBridge);
+                var policy = new ClaudeTurn.ToolPolicy(request.Mode, _options.ToolBridge);
+                var turn = new ClaudeTurn(transport, sink, policy);
                 cancellationToken.ThrowIfCancellationRequested();
                 dispatched = true;
                 await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);

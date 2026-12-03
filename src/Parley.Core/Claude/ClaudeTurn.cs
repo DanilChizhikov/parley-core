@@ -10,16 +10,18 @@ namespace Parley.Core.Claude
     {
         private readonly ClaudeTransport _transport;
         private readonly IAgentSink _sink;
-        private readonly IClaudeToolBridge? _bridge;
+        private readonly PermissionMode _mode;
+        private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
         private Task _mapped = Task.CompletedTask;
 
-        internal ClaudeTurn(ClaudeTransport transport, IAgentSink sink, IClaudeToolBridge? bridge)
+        internal ClaudeTurn(ClaudeTransport transport, IAgentSink sink, ToolPolicy policy)
         {
             _transport = transport;
             _sink = sink;
-            _bridge = bridge;
+            _mode = policy.Mode;
+            _bridge = new SdkMcpBridge(policy.Bridge, sink, policy.Mode);
             _mapper = new ClaudeStreamMapper(sink);
         }
 
@@ -82,6 +84,14 @@ namespace Parley.Core.Claude
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
+                    case "can_use_tool" when _mode == PermissionMode.Plan:
+                        var denial = new JObject
+                        {
+                            ["behavior"] = "deny",
+                            ["message"] = "Tool approval is disabled in Plan mode."
+                        };
+                        response = ClaudeWire.Reply(control.Id, denial);
+                        break;
                     case "can_use_tool":
                         await control.After.ConfigureAwait(false);
                         var name = (string?)control.Body["tool_name"] ?? "unknown";
@@ -94,8 +104,7 @@ namespace Parley.Core.Claude
                         response = ClaudeWire.Reply(control.Id, permission);
                         break;
                     case "mcp_message":
-                        var bridge = new SdkMcpBridge(_bridge, _sink);
-                        var result = await bridge.HandleAsync(control.Body, token).ConfigureAwait(false);
+                        var result = await _bridge.HandleAsync(control.Body, token).ConfigureAwait(false);
                         response = ClaudeWire.Reply(control.Id, result);
                         break;
                     default:
@@ -142,6 +151,8 @@ namespace Parley.Core.Claude
                 }
             }
         }
+
+        internal sealed record ToolPolicy(PermissionMode Mode, IClaudeToolBridge? Bridge);
 
         private sealed record ControlRequest(string Id, JObject Body, Task After);
 
