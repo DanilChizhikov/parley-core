@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -69,8 +70,7 @@ namespace Parley.Core
             }
 
             var envelope = new RecordDocument { Version = Version, Record = record };
-            var json = JsonConvert.SerializeObject(envelope, Settings);
-            return Utf8.GetBytes(json + "\n");
+            return Serialize(envelope, "\n");
         }
 
         public static SessionRecord ReadRecord(byte[] bytes)
@@ -110,10 +110,13 @@ namespace Parley.Core
         private static bool IsName<T>(string? value) where T : Enum =>
             value is not null && Enum.IsDefined(typeof(T), value);
 
-        private static byte[] Serialize(object value)
+        private static byte[] Serialize(object value, string suffix = "")
         {
-            var json = JsonConvert.SerializeObject(value, Settings);
-            return Utf8.GetBytes(json);
+            var serializer = JsonSerializer.Create(Settings);
+            using var output = new StringWriter(CultureInfo.InvariantCulture);
+            using var writer = new JsonTextWriter(output);
+            serializer.Serialize(writer, value);
+            return Utf8.GetBytes(output.ToString() + suffix);
         }
 
         private static JObject ReadDocument(byte[] bytes)

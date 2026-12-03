@@ -9,12 +9,14 @@ namespace Parley.Core
     {
         private readonly SessionBinding _binding;
         private readonly ISessionHost _host;
+        private readonly CancellationTokenSource _turnLifetime;
         private ExceptionDispatchInfo? _failure;
 
-        public SessionJournal(SessionBinding binding, ISessionHost host)
+        public SessionJournal(SessionBinding binding, ISessionHost host, CancellationTokenSource turnLifetime)
         {
             _binding = binding;
             _host = host;
+            _turnLifetime = turnLifetime;
         }
 
         public ValueTask StartAsync(TurnStarted started, TurnRequest request)
@@ -66,7 +68,19 @@ namespace Parley.Core
             {
                 var failure = error as SessionPersistenceException ?? new SessionPersistenceException(error);
                 _failure = ExceptionDispatchInfo.Capture(failure);
+                AbortTurn();
                 throw failure;
+            }
+        }
+
+        private void AbortTurn()
+        {
+            try
+            {
+                _turnLifetime.Cancel();
+            }
+            catch (AggregateException)
+            {
             }
         }
 

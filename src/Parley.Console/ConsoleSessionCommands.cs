@@ -29,7 +29,7 @@ internal static class ConsoleSessionCommands
                 return 0;
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SessionPersistenceException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or SessionPersistenceException)
         {
             Console.Error.WriteLine("Could not access the session transcript.");
             return 1;
