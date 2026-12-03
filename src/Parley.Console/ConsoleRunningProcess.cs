@@ -5,13 +5,13 @@ namespace Parley.ConsoleHost;
 
 internal sealed class ConsoleRunningProcess(Process process) : IRunningProcess
 {
-    private int _disposed;
-
     public Stream StandardInput { get; } = process.StandardInput.BaseStream;
 
     public Stream StandardOutput { get; } = process.StandardOutput.BaseStream;
 
     public Stream StandardError { get; } = process.StandardError.BaseStream;
+
+    private int _disposed;
 
     public async ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken)
     {
