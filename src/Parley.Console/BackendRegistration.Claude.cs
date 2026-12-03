@@ -2,7 +2,7 @@ namespace Parley.ConsoleHost;
 
 internal static partial class BackendRegistration
 {
-    static partial void RegisterClaude(IDictionary<string, IConsoleBackend> backends)
+    private static partial void RegisterClaude(IDictionary<string, IConsoleBackend> backends)
     {
         var runner = new ConsoleProcessRunner();
         var host = new ClaudeInteractiveHost();

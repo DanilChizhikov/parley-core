@@ -2,8 +2,8 @@ namespace Parley.Core.Claude
 {
     public enum ClaudeAuthAction : byte
     {
-        Login,
-        Logout,
-        SetupToken
+        Login = 0,
+        Logout = 1,
+        SetupToken = 2
     }
 }

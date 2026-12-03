@@ -11,9 +11,9 @@ internal static partial class BackendRegistration
         return backends;
     }
 
-    static partial void RegisterClaude(IDictionary<string, IConsoleBackend> backends);
+    private static partial void RegisterClaude(IDictionary<string, IConsoleBackend> backends);
 
-    static partial void RegisterCodex(IDictionary<string, IConsoleBackend> backends);
+    private static partial void RegisterCodex(IDictionary<string, IConsoleBackend> backends);
 
-    static partial void RegisterOpenAi(IDictionary<string, IConsoleBackend> backends);
+    private static partial void RegisterOpenAi(IDictionary<string, IConsoleBackend> backends);
 }
