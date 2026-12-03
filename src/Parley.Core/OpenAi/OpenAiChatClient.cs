@@ -47,9 +47,11 @@ namespace Parley.Core.OpenAi
             CheckStatus(response.StatusCode);
             using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
             using var reader = new StreamReader(stream, Encoding.UTF8, true, 4096, true);
-            var framing = new OpenAiStreamFraming();
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            var framing = new OpenAiStreamFraming(mediaType);
             var buffer = new char[4096];
             var memory = buffer.AsMemory();
+            var choiceFinished = false;
             while (true)
             {
                 var count = await reader.ReadAsync(memory, cancellationToken).ConfigureAwait(false);
@@ -63,14 +65,48 @@ namespace Parley.Core.OpenAi
                         throw new AgentBackendException("openai_stream_error", "The API reported a streaming error.");
                     }
 
+                    var choice = OpenAiJson.GetPrimaryChoice(packet);
+                    if (choice is not null)
+                    {
+                        if (choiceFinished)
+                        {
+                            throw new JsonReaderException("Received more data for a finished choice.");
+                        }
+
+                        choiceFinished = ReadFinishReason(choice);
+                    }
+
                     yield return packet;
                 }
 
-                if (count == 0 || framing.IsDone)
+                if (framing.IsDone)
                 {
                     yield break;
                 }
+
+                if (count == 0)
+                {
+                    if (framing.RequiresTerminalMarker && !choiceFinished)
+                    {
+                        throw new AgentBackendException("openai_incomplete_stream", "The API stream ended before the completion finished.");
+                    }
+
+                    yield break;
+                }
             }
+        }
+
+        private static bool ReadFinishReason(JObject choice)
+        {
+            var reason = choice["finish_reason"];
+            return reason switch
+            {
+                null or { Type: JTokenType.Null } => false,
+                JValue { Value: "stop" or "tool_calls" or "function_call" } => true,
+                JValue { Value: "length" or "content_filter" } => throw new AgentBackendException(
+                    "openai_incomplete_stream", "The API stopped before the completion finished."),
+                _ => throw new JsonReaderException("Unexpected completion finish reason.")
+            };
         }
 
         private static void CheckStatus(HttpStatusCode status)

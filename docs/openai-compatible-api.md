@@ -13,6 +13,8 @@ dotnet run --project src/Parley.Console -- contract openai --endpoint https://ap
 
 Add `--text-tools` for models that accept tool definitions and calls through plain text. The regular console command runs without host tools. The contract command makes real model requests and checks streamed text, approved and denied calls to a harmless echo tool, and cancellation after a streamed text delta. It requires a model capable of following the selected tool protocol. CI uses synthetic replay data under `tests/Parley.Core.Tests/Replay/openai/v1`.
 
+An SSE stream must end with `[DONE]` or report a successful `finish_reason` for the first choice before closing. A stream that closes without either fails with `openai_incomplete_stream` before any tool from that response can run. A length limit or content filter also fails the turn before tool execution. For NDJSON responses, a clean end of the HTTP body after complete JSON records is a valid terminator. The adapter uses the SSE or NDJSON media type when provided and otherwise recognizes the framing from the response body.
+
 ## Embedding the adapter
 
 Create one `OpenAiCompatibleBackend` per `AgentSession` using the types in `Parley.Core.OpenAi`. The host owns the injected `HttpClient` and configures its handler. Use a client without default authorization headers. The adapter resolves the optional `ISecretStore` reference each turn and sets authorization on individual requests.

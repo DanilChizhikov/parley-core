@@ -41,7 +41,8 @@ namespace Parley.Core.OpenAi
                 HasUsage = true;
             }
 
-            if (chunk["choices"] is not JArray choices || choices.Count == 0 || choices[0] is not JObject choice)
+            var choice = OpenAiJson.GetPrimaryChoice(chunk);
+            if (choice is null)
             {
                 return;
             }

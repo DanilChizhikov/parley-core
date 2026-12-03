@@ -65,6 +65,126 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
+    [DataRow(true, "text/event-stream")]
+    [DataRow(false, "text/event-stream")]
+    [DataRow(true, null)]
+    [DataRow(false, null)]
+    public async Task TruncatedSseFailsBeforeApprovalOrExecution(bool toolCall, string? mediaType)
+    {
+        var chunk = toolCall ? ToolChunk("echo", "{}") : Reply;
+        var replay = $"data: {chunk}\n\n";
+        using var handler = new ReplayHandler(replay, Reply) { MediaType = mediaType };
+        using var client = new HttpClient(handler);
+        var tools = new Echo();
+        var options = Options();
+        var backend = new OpenAiCompatibleBackend(options, client, null, tools);
+        var host = new ApprovingHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), ".");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, default);
+
+        Assert.AreEqual(TurnStatus.Failed, result.Status);
+        Assert.AreEqual("openai_incomplete_stream", result.ErrorCode);
+        Assert.AreEqual(0, host.ApprovalCount);
+        Assert.AreEqual(0, tools.Calls.Count);
+        Assert.AreEqual(1, handler.Bodies.Count);
+    }
+
+    [TestMethod]
+    [DataRow("length")]
+    [DataRow("content_filter")]
+    public async Task IncompleteChoiceDoesNotExecuteToolsEvenWithDoneMarker(string reason)
+    {
+        var invocation = ToolChunk("echo", "{}");
+        var terminal = $"{{\"choices\":[{{\"index\":0,\"finish_reason\":\"{reason}\"}}]}}";
+        var replay = $"data: {invocation}\n\ndata: {terminal}\n\n{Done}";
+        using var handler = new ReplayHandler(replay, Reply) { MediaType = "text/event-stream" };
+        using var client = new HttpClient(handler);
+        var tools = new Echo();
+        var options = Options();
+        var backend = new OpenAiCompatibleBackend(options, client, null, tools);
+        var host = new ApprovingHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), ".");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, default);
+
+        Assert.AreEqual(TurnStatus.Failed, result.Status);
+        Assert.AreEqual("openai_incomplete_stream", result.ErrorCode);
+        Assert.AreEqual(0, host.ApprovalCount);
+        Assert.AreEqual(0, tools.Calls.Count);
+        Assert.AreEqual(1, handler.Bodies.Count);
+    }
+
+    [TestMethod]
+    [DataRow("data: [DONE]\n\n")]
+    [DataRow("data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n")]
+    public async Task SseAcceptsAnExplicitTerminalMarker(string terminal)
+    {
+        var replay = $"data: {Reply}\n\n{terminal}";
+        using var handler = new ReplayHandler(replay) { MediaType = "text/event-stream" };
+        using var client = new HttpClient(handler);
+        var options = Options();
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        var sink = new Sink();
+
+        await RunAsync(backend, sink);
+
+        Assert.AreEqual("done", sink.Events.OfType<TextDelta>().Single().Text);
+    }
+
+    [TestMethod]
+    public async Task OtherChoiceFinishDoesNotCompleteThePrimaryChoice()
+    {
+        const string otherChoice = "{\"choices\":[{\"index\":1,\"finish_reason\":\"stop\"}]}";
+        var replay = $"data: {Reply}\n\ndata: {otherChoice}\n\n";
+        using var handler = new ReplayHandler(replay) { MediaType = "text/event-stream" };
+        using var client = new HttpClient(handler);
+        var options = Options();
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        var sink = new Sink();
+
+        var error = await Assert.ThrowsExactlyAsync<AgentBackendException>(() => RunAsync(backend, sink));
+
+        Assert.AreEqual("openai_incomplete_stream", error.Code);
+    }
+
+    [TestMethod]
+    public async Task DeclaredNdjsonAcceptsEofAfterACompleteRecord()
+    {
+        using var handler = new ReplayHandler(Reply) { MediaType = "application/x-ndjson" };
+        using var client = new HttpClient(handler);
+        var options = Options();
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        var sink = new Sink();
+
+        await RunAsync(backend, sink);
+
+        Assert.AreEqual("done", sink.Events.OfType<TextDelta>().Single().Text);
+    }
+
+    [TestMethod]
+    [DataRow("text/event-stream", Reply)]
+    [DataRow("application/x-ndjson", "data: [DONE]\n\n")]
+    [DataRow(null, "garbage\n")]
+    public async Task UnexpectedStreamFramingFails(string? mediaType, string invalid)
+    {
+        var replay = mediaType == "application/x-ndjson" ? Reply + "\n" + invalid : invalid;
+        using var handler = new ReplayHandler(replay) { MediaType = mediaType };
+        using var client = new HttpClient(handler);
+        var options = Options();
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        var sink = new Sink();
+
+        var error = await Assert.ThrowsExactlyAsync<AgentBackendException>(() => RunAsync(backend, sink));
+
+        Assert.AreEqual("openai_invalid_stream", error.Code);
+    }
+
+    [TestMethod]
     [DataRow("missing", "{}", PermissionMode.Manual)]
     [DataRow("echo", "[]", PermissionMode.Manual)]
     [DataRow("echo", "{}", PermissionMode.Plan)]
@@ -347,6 +467,20 @@ public sealed class OpenAiCompatibleBackendTests
         }
     }
 
+    private sealed class ApprovingHost : ISessionHost
+    {
+        public int ApprovalCount { get; private set; }
+
+        public ValueTask PublishAsync(SessionEvent message) => ValueTask.CompletedTask;
+
+        public ValueTask<ApprovalDecision> RequestApprovalAsync(ApprovalRequest request, CancellationToken cancellationToken)
+        {
+            ApprovalCount++;
+            var decision = new ApprovalDecision(true);
+            return ValueTask.FromResult(decision);
+        }
+    }
+
     private sealed class Secrets : ISecretStore
     {
         public string? Lookup { get; private set; }
@@ -367,6 +501,7 @@ public sealed class OpenAiCompatibleBackendTests
         public string? Endpoint { get; private set; }
         public string? Authorization { get; private set; }
         public HttpStatusCode Status { get; init; } = HttpStatusCode.OK;
+        public string? MediaType { get; init; }
         public bool WaitForCancellation { get; init; }
         public TaskCompletionSource Reading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ReplayStream? LastStream { get; private set; }
@@ -383,6 +518,11 @@ public sealed class OpenAiCompatibleBackendTests
             var reading = WaitForCancellation ? Reading : null;
             LastStream = new ReplayStream(bytes, reading);
             var content = new StreamContent(LastStream);
+            if (MediaType is not null)
+            {
+                content.Headers.ContentType = new MediaTypeHeaderValue(MediaType);
+            }
+
             return new HttpResponseMessage(Status) { Content = content };
         }
 

@@ -11,8 +11,20 @@ namespace Parley.Core.OpenAi
         private readonly StringBuilder _line = new();
         private readonly StringBuilder _data = new();
         private bool _previousCarriageReturn;
+        private Framing _framing;
+
+        public OpenAiStreamFraming(string? mediaType)
+        {
+            _framing = mediaType?.ToLowerInvariant() switch
+            {
+                "text/event-stream" => Framing.Sse,
+                "application/x-ndjson" or "application/ndjson" => Framing.Ndjson,
+                _ => Framing.Undetermined
+            };
+        }
 
         public bool IsDone { get; private set; }
+        public bool RequiresTerminalMarker => _framing == Framing.Sse;
 
         public List<JObject> Feed(char[] buffer, int count)
         {
@@ -51,6 +63,7 @@ namespace Parley.Core.OpenAi
             _line.Clear();
             if (line.StartsWith("data:", StringComparison.Ordinal))
             {
+                SetFraming(Framing.Sse);
                 if (_data.Length > 0)
                 {
                     _data.Append('\n');
@@ -66,10 +79,31 @@ namespace Parley.Core.OpenAi
             }
             else if (line.StartsWith("{", StringComparison.Ordinal) || line == "[DONE]")
             {
-                Dispatch(packets, true);
+                SetFraming(Framing.Ndjson);
                 _data.Append(line);
                 Dispatch(packets, true);
             }
+            else if (line.StartsWith(":", StringComparison.Ordinal)
+                || line.StartsWith("event:", StringComparison.Ordinal)
+                || line.StartsWith("id:", StringComparison.Ordinal)
+                || line.StartsWith("retry:", StringComparison.Ordinal))
+            {
+                SetFraming(Framing.Sse);
+            }
+            else
+            {
+                throw new JsonReaderException("Unexpected completion stream framing.");
+            }
+        }
+
+        private void SetFraming(Framing framing)
+        {
+            if (_framing != Framing.Undetermined && _framing != framing)
+            {
+                throw new JsonReaderException("Inconsistent completion stream framing.");
+            }
+
+            _framing = framing;
         }
 
         private void Dispatch(List<JObject> packets, bool requireComplete)
@@ -96,6 +130,13 @@ namespace Parley.Core.OpenAi
             catch (JsonException) when (!requireComplete)
             {
             }
+        }
+
+        private enum Framing
+        {
+            Undetermined,
+            Sse,
+            Ndjson
         }
     }
 }
