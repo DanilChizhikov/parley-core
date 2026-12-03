@@ -10,7 +10,7 @@
 
 Core compiles against .NET Standard 2.1 using C# 9. Its public contracts expose only BCL and core types. Unity integration is verified as part of the Unity migration.
 
-Adapters use Newtonsoft.Json 13.0.2 as a runtime dependency. Unity hosts supply it through `com.unity.nuget.newtonsoft-json` 3.2.1, which includes assembly version 13.0.0.0. .NET consumers receive it as a transitive package dependency.
+Adapters compile against Newtonsoft.Json 13.0.2 and accept compatible 13.x releases at runtime. Unity hosts supply it through `com.unity.nuget.newtonsoft-json` 3.2.1, which includes assembly version 13.0.0.0. .NET consumers receive it as a transitive package dependency.
 
 ## Public API versioning
 
