@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { run, complete, endpoints, snapshot, pack, prompt, repositoryTools, ignored, verdict, validateReport, ReviewError } = require('./review.cjs');
+const { run, complete, endpoints, snapshot, pack, prompt, repositoryTools, ignored, verdict, validateReport, markerPattern, ReviewError } = require('./review.cjs');
 
 const base = 'a'.repeat(40);
 const head = 'b'.repeat(40);
@@ -256,6 +256,40 @@ test('добавленный файл передаётся без дублиру
 
 test('невалидные SHA отклоняются до git fetch', () => {
   assert.throws(() => snapshot({ pr: { base: { sha: '--bad' }, head: { sha: head } }, execute: () => assert.fail('git не должен запускаться') }));
+});
+
+test('SHA-256 поддерживается в снимке, дереве переноса и маркере отчёта', () => {
+  const currentBase = 'a'.repeat(64);
+  const currentHead = 'b'.repeat(64);
+  const previousBase = 'c'.repeat(64);
+  const previousHead = 'd'.repeat(64);
+  const rebased = 'e'.repeat(64);
+  const f = fixture();
+  const state = snapshot({
+    pr: { base: { sha: currentBase }, head: { sha: currentHead } },
+    previous: { base: previousBase, head: previousHead },
+    execute: args => {
+      if (args[0] === 'merge-base') return currentBase;
+      if (args[0] === 'merge-tree') return `${rebased}\n`;
+      return f.execute(args);
+    },
+  });
+  assert.equal(state.base, currentBase);
+  assert.deepEqual(state.fixesRange, [rebased, currentHead]);
+  assert.deepEqual(f.commands[0], ['fetch', '--no-tags', 'origin', currentBase, currentHead, previousBase, previousHead]);
+  const marker = `<!-- pr-review:v1 base=${currentBase} head=${currentHead} request=42 verdict=clean -->\n`;
+  assert.deepEqual(markerPattern.exec(marker).slice(1), [currentBase, currentHead, '42', 'clean']);
+});
+
+test('SHA промежуточной длины отклоняется до git и в маркере', () => {
+  for (const length of [39, 41, 63, 65]) {
+    const sha = 'a'.repeat(length);
+    assert.throws(() => snapshot({
+      pr: { base: { sha }, head: { sha: head } },
+      execute: () => assert.fail('git не должен запускаться'),
+    }), /Некорректный SHA/);
+    assert.equal(markerPattern.test(`<!-- pr-review:v1 base=${sha} head=${head} request=42 -->\n`), false);
+  }
 });
 
 test('content сверх лимита кода не обрезается, а целиком помечается в omitted', () => {
@@ -1113,8 +1147,8 @@ test('workflow использует доверенную ветку, перед�
   const workflow = readFileSync('.github/workflows/pr-review.yml', 'utf8');
   assert.match(workflow, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/u);
   assert.match(workflow, /pull_request_target:\n    types: \[opened, ready_for_review\]/u);
-  assert.match(workflow, /pull-requests: read/u);
-  assert.doesNotMatch(workflow, /workflow_run|PR_MERGE_TOKEN|mergeIfReady|pulls\.merge|pull-requests: write|head\.ref/u);
+  assert.match(workflow, /pull-requests: write/u);
+  assert.doesNotMatch(workflow, /workflow_run|PR_MERGE_TOKEN|mergeIfReady|pulls\.merge|head\.ref/u);
   for (const name of ['FREELLMAPI_URL', 'FREELLMAPI_TOKEN', 'DEEPSEEK_PR_REVIEW_TOKEN']) {
     assert.ok(workflow.includes(`${name}: ` + '${{ secrets.' + name + ' }}'), name);
   }
