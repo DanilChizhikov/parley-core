@@ -1,0 +1,166 @@
+name: issue-status
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [develop, master]
+
+permissions:
+  pull-requests: read
+  issues: write
+
+jobs:
+  complete-issues:
+    if: >-
+      (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') &&
+      (github.event.pull_request.merged || !github.event.pull_request.number)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close issues and set Done
+        uses: actions/github-script@v8
+        env:
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        with:
+          script: |
+            function findClosingIssues(body) {
+              const numbers = new Set();
+              const lines = (body ?? '').split(/\r?\n/);
+              let fence;
+              let inComment = false;
+              for (const line of lines) {
+                if (inComment) {
+                  if (line.includes('-->')) inComment = false;
+                  continue;
+                }
+                const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+                if (fence) {
+                  if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+                    fence = undefined;
+                  }
+                  continue;
+                }
+                if (marker) {
+                  fence = marker[1];
+                  continue;
+                }
+                const commentStart = line.indexOf('<!--');
+                if (commentStart >= 0) {
+                  inComment = !line.includes('-->', commentStart + 4);
+                  continue;
+                }
+                const match = /^ {0,3}(?:clos(?:e[sd]?|ing)|fix(?:es|ed|ing)?|resolv(?:e[sd]?|ing)):?[ \t]+#([1-9]\d*)[ \t]*$/i.exec(line);
+                const number = Number(match?.[1]);
+                if (Number.isSafeInteger(number)) numbers.add(number);
+              }
+              return [...numbers];
+            }
+
+            async function queryProject(query, variables) {
+              const response = await fetch(process.env.GITHUB_GRAPHQL_URL, {
+                method: 'POST',
+                headers: {
+                  'authorization': `Bearer ${process.env.PROJECT_TOKEN}`,
+                  'content-type': 'application/json'
+                },
+                body: JSON.stringify({ query, variables })
+              });
+              if (!response.ok) throw new Error(`Project API returned HTTP ${response.status}`);
+              const scopes = response.headers.get('x-oauth-scopes');
+              if (scopes && !scopes.split(',').map(scope => scope.trim()).includes('project')) {
+                throw new Error('PROJECT_TOKEN needs the project scope for write access to Project #38');
+              }
+              const result = await response.json();
+              if (result.errors?.length) throw new Error(result.errors.map(error => error.message).join('; '));
+              return result.data;
+            }
+
+            const pullNumber = context.payload.pull_request?.number ?? context.payload.number;
+            if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) {
+              throw new Error('The merge event is missing the pull request number');
+            }
+
+            const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
+            const repository = `${context.repo.owner}/${context.repo.repo}`.toLowerCase();
+            if (!pull.merged || !['develop', 'master'].includes(pull.base.ref) ||
+                context.ref !== `refs/heads/${pull.base.ref}` || pull.base.repo.full_name.toLowerCase() !== repository) {
+              core.info(`PR #${pullNumber} was not merged into a supported branch of this repository`);
+              return;
+            }
+
+            const issueNumbers = findClosingIssues(pull.body);
+            if (!issueNumbers.length) return;
+            if (!process.env.PROJECT_TOKEN) throw new Error('Set PROJECT_TOKEN before closing issues for Project #38');
+
+            const issues = [];
+            for (const number of issueNumbers) {
+              const { data: issue } = await github.rest.issues.get({ ...context.repo, issue_number: number });
+              if (issue.pull_request) throw new Error(`#${number} is a pull request`);
+              issues.push({ number, issue });
+            }
+
+            const unresolved = new Set(issues.map(({ issue }) => issue.node_id));
+            const items = new Map();
+            let cursor = null;
+            let project;
+            let done;
+            do {
+              const data = await queryProject(`query Project($owner: String!, $number: Int!, $cursor: String) {
+                user(login: $owner) {
+                  projectV2(number: $number) {
+                    id
+                    viewerCanUpdate
+                    field(name: "Status") {
+                      ... on ProjectV2SingleSelectField { id options { id name } }
+                    }
+                    items(first: 100, after: $cursor) {
+                      nodes {
+                        id
+                        content { ... on Issue { id } }
+                        status: fieldValueByName(name: "Status") {
+                          ... on ProjectV2ItemFieldSingleSelectValue { optionId }
+                        }
+                      }
+                      pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }
+              }`, { owner: 'DanilChizhikov', number: 38, cursor });
+
+              project = data.user?.projectV2;
+              if (!project?.viewerCanUpdate) throw new Error('PROJECT_TOKEN needs write access to Project #38');
+              done = project.field?.options?.find(option => option.name === 'Done');
+              if (!done) throw new Error('The Status field in Project #38 is missing the Done option');
+
+              for (const item of project.items.nodes) {
+                const issueId = item?.content?.id;
+                if (unresolved.delete(issueId)) items.set(issueId, item);
+              }
+              cursor = project.items.pageInfo.hasNextPage ? project.items.pageInfo.endCursor : null;
+            } while (cursor && unresolved.size);
+
+            const missing = issues.filter(({ issue }) => unresolved.has(issue.node_id)).map(({ number }) => `#${number}`);
+            if (missing.length) throw new Error(`${missing.join(', ')} missing from Project #38`);
+
+            for (const { number, issue } of issues) {
+              if (issue.state !== 'closed' || issue.state_reason !== 'completed') {
+                const { data: closed } = await github.rest.issues.update({
+                  ...context.repo, issue_number: number, state: 'closed', state_reason: 'completed'
+                });
+                if (closed.state !== 'closed' || closed.state_reason !== 'completed') {
+                  throw new Error(`Issue #${number} did not close as completed`);
+                }
+              }
+
+              const item = items.get(issue.node_id);
+              if (item.status?.optionId !== done.id) {
+                const result = await queryProject(`mutation SetDone($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                  updateProjectV2ItemFieldValue(input: {
+                    projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: { singleSelectOptionId: $optionId }
+                  }) { projectV2Item { id } }
+                }`, { projectId: project.id, itemId: item.id, fieldId: project.field.id, optionId: done.id });
+                if (result.updateProjectV2ItemFieldValue?.projectV2Item?.id !== item.id) {
+                  throw new Error(`Project #38 did not confirm the update for issue #${number}`);
+                }
+              }
+              core.info(`Issue #${number} is closed and Done in Project #38`);
+            }

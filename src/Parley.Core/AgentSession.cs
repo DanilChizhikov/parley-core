@@ -1,0 +1,116 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Parley.Core
+{
+    public sealed class AgentSession : IAsyncDisposable
+    {
+        private readonly IAgentBackend _backend;
+        private readonly ISessionHost _host;
+        private readonly SemaphoreSlim _turnGate = new(1);
+        private readonly CancellationTokenSource _shutdown = new();
+        private readonly object _disposalLock = new();
+        private Task? _disposal;
+
+        public AgentSession(IAgentBackend backend, ISessionHost host)
+        {
+            _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+            _host = host ?? throw new ArgumentNullException(nameof(host));
+        }
+
+        public async Task<TurnFinished> RunTurnAsync(TurnRequest request, CancellationToken cancellationToken)
+        {
+            ThrowIfDisposing();
+            if (!_turnGate.Wait(0))
+            {
+                throw new InvalidOperationException("A turn is already running.");
+            }
+
+            try
+            {
+                ThrowIfDisposing();
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+                var turnId = Guid.NewGuid();
+                var sink = new TurnSink(turnId, _host, lifetime.Token);
+                var started = new TurnStarted(turnId, request.Session);
+                await _host.PublishAsync(started).ConfigureAwait(false);
+
+                var result = await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
+                await sink.FinishAsync(result).ConfigureAwait(false);
+                return result;
+            }
+            finally
+            {
+                _turnGate.Release();
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            lock (_disposalLock)
+            {
+                _disposal ??= Task.Run(DisposeBackendAsync);
+                return new ValueTask(_disposal);
+            }
+        }
+
+        private async Task<TurnFinished> RunBackendAsync(
+            TurnRequest request,
+            TurnSink sink,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await _backend.RunTurnAsync(request, sink, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return new TurnFinished(sink.TurnId, TurnStatus.Completed);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return new TurnFinished(sink.TurnId, TurnStatus.Cancelled);
+            }
+            catch (AgentBackendException exception)
+            {
+                return new TurnFinished(sink.TurnId, TurnStatus.Failed, exception.Code);
+            }
+            catch (Exception)
+            {
+                return new TurnFinished(sink.TurnId, TurnStatus.Failed, "backend_failure");
+            }
+        }
+
+        private void ThrowIfDisposing()
+        {
+            lock (_disposalLock)
+            {
+                if (_disposal is not null)
+                {
+                    throw new ObjectDisposedException(nameof(AgentSession));
+                }
+            }
+        }
+
+        private async Task DisposeBackendAsync()
+        {
+            try
+            {
+                _shutdown.Cancel();
+            }
+            finally
+            {
+                await _turnGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await _backend.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _shutdown.Dispose();
+                    _turnGate.Release();
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="src/Parley.Core/Parley.Core.csproj" />
+  <Project Path="src/Parley.Console/Parley.Console.csproj" />
+  <Project Path="tests/Parley.Core.Tests/Parley.Core.Tests.csproj" />
+</Solution>

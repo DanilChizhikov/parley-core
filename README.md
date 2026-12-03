@@ -1,1 +1,31 @@
-# parley-core
+# Parley Core
+
+Parley Core defines portable contracts for agent backends, sessions, and tools. The library targets `netstandard2.1` for Unity 6000.0 and modern .NET hosts. The `net10.0` console project provides a minimal reference host.
+
+See [API compatibility and versioning](docs/api-compatibility.md) and the [Unity extraction inventory](docs/core-extraction.md).
+
+## Develop in VS Code
+
+Open the repository root with the .NET 10 SDK installed and install the recommended C# extension (`ms-dotnettools.csharp`).
+
+- Build the solution with **⇧⌘B** on macOS or **Ctrl+Shift+B** on Windows and Linux.
+- Start the **Parley Console** debugger with **F5**. VS Code builds the solution and opens the console in the integrated terminal.
+- Run the tests with the **test** task from **Tasks: Run Task**.
+
+## Develop from the command line
+
+```sh
+dotnet build Parley.slnx --configuration Debug
+dotnet test Parley.slnx --configuration Debug --no-build
+dotnet run --project src/Parley.Console/Parley.Console.csproj --configuration Debug --no-build
+```
+
+CI builds and runs tests in Release on Linux, macOS, and Windows. The test run uses local fixtures and requires no backend credentials.
+
+The repository uses Git SHA-256. Source Link is disabled because the .NET 10 GitHub provider rejects 64-character revision IDs.
+
+## GitHub Project scripts
+
+The scripts use Bash, GitHub CLI (`gh`), and `jq`. Authenticate `gh` with access to the Parley Core project and the `project` scope before updating issue status. See the [script reference](scripts/README.md).
+
+Before merging the first feature PR, configure the `PROJECT_TOKEN` repository Actions secret with a dedicated token that can update GitHub Project 38. Keep local `gh` credentials separate from Actions credentials.
