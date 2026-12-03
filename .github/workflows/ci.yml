@@ -4,7 +4,12 @@ on:
   push:
     branches: [develop, master]
   pull_request:
-    branches: [develop, master]
+    branches:
+      - develop
+      - master
+      - feature/c05-session-persistence
+      - feature/c06-session-ownership
+      - feature/c07-tool-policy
 
 permissions:
   contents: read
