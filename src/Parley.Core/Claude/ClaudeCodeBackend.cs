@@ -53,7 +53,7 @@ namespace Parley.Core.Claude
                 _sessionId = (string?)result["session_id"] ?? _sessionId;
                 ThrowIfFailed(result);
             }
-            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (cancellationToken.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 try
                 {

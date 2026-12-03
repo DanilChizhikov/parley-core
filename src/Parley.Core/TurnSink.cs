@@ -6,17 +6,17 @@ namespace Parley.Core
 {
     internal sealed class TurnSink : IAgentSink
     {
-        private readonly ISessionHost _host;
+        private readonly Publication _publication;
         private readonly CancellationToken _turnCancellation;
         private readonly SemaphoreSlim _eventGate = new(1);
         private bool _finished;
 
         public Guid TurnId { get; }
 
-        public TurnSink(Guid turnId, ISessionHost host, CancellationToken turnCancellation)
+        public TurnSink(Guid turnId, Publication publication, CancellationToken turnCancellation)
         {
             TurnId = turnId;
-            _host = host;
+            _publication = publication;
             _turnCancellation = turnCancellation;
         }
 
@@ -27,7 +27,7 @@ namespace Parley.Core
             {
                 EnsureActive();
                 var received = new BackendEventReceived(TurnId, message);
-                await _host.PublishAsync(received).ConfigureAwait(false);
+                await _publication.PublishAsync(received).ConfigureAwait(false);
             }
             finally
             {
@@ -46,17 +46,19 @@ namespace Parley.Core
             {
                 EnsureActive();
                 var requested = new ApprovalRequested(TurnId, call);
-                await _host.PublishAsync(requested).ConfigureAwait(false);
+                await _publication.PublishAsync(requested).ConfigureAwait(false);
 
                 var outcome = ApprovalOutcome.Failed;
+                ApprovalDecision? accepted = null;
                 try
                 {
                     token.ThrowIfCancellationRequested();
                     var request = new ApprovalRequest(TurnId, call);
-                    var response = _host.RequestApprovalAsync(request, token);
+                    var response = _publication.Host.RequestApprovalAsync(request, token);
                     var decision = await AwaitDecisionAsync(response, token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
                     outcome = decision.Allowed ? ApprovalOutcome.Allowed : ApprovalOutcome.Denied;
+                    accepted = decision;
                     return decision;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -67,7 +69,7 @@ namespace Parley.Core
                 finally
                 {
                     var settled = new ApprovalSettled(TurnId, call.Id, outcome);
-                    await _host.PublishAsync(settled).ConfigureAwait(false);
+                    await _publication.PublishAsync(settled, accepted).ConfigureAwait(false);
                 }
             }
             finally
@@ -82,7 +84,7 @@ namespace Parley.Core
             try
             {
                 _finished = true;
-                await _host.PublishAsync(result).ConfigureAwait(false);
+                await _publication.PublishAsync(result).ConfigureAwait(false);
             }
             finally
             {
@@ -124,6 +126,12 @@ namespace Parley.Core
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
             throw new OperationCanceledException(cancellationToken);
+        }
+
+        internal sealed record Publication(ISessionHost Host, SessionJournal? Journal)
+        {
+            public ValueTask PublishAsync(SessionEvent message, ApprovalDecision? decision = null) =>
+                Journal is null ? Host.PublishAsync(message) : Journal.PublishAsync(message, decision);
         }
     }
 }

@@ -117,7 +117,7 @@ namespace Parley.Core.Claude
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
             }
-            catch (Exception) when (!token.IsCancellationRequested)
+            catch (Exception error) when (!token.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 var failure = ClaudeWire.Error(control.Id);
                 await _transport.WriteAsync(failure, token).ConfigureAwait(false);

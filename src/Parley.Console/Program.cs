@@ -15,6 +15,11 @@ Console.CancelKeyPress += cancel;
 
 try
 {
+    if (args.Length > 0 && args[0] == "session")
+    {
+        return await ConsoleSessionCommands.RunAsync(args[1..], cancellation.Token);
+    }
+
     if (args.Length > 0 && args[0] is "run" or "contract")
     {
         var backends = BackendRegistration.Create();

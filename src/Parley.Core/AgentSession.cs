@@ -8,15 +8,21 @@ namespace Parley.Core
     {
         private readonly IAgentBackend _backend;
         private readonly ISessionHost _host;
+        private readonly SessionBinding? _binding;
         private readonly SemaphoreSlim _turnGate = new(1);
         private readonly CancellationTokenSource _shutdown = new();
         private readonly object _disposalLock = new();
         private Task? _disposal;
 
-        public AgentSession(IAgentBackend backend, ISessionHost host)
+        public AgentSession(IAgentBackend backend, ISessionHost host) : this(backend, host, null)
+        {
+        }
+
+        public AgentSession(IAgentBackend backend, ISessionHost host, SessionBinding? binding)
         {
             _backend = backend ?? throw new ArgumentNullException(nameof(backend));
             _host = host ?? throw new ArgumentNullException(nameof(host));
+            _binding = binding;
         }
 
         public async Task<TurnFinished> RunTurnAsync(TurnRequest request, CancellationToken cancellationToken)
@@ -32,9 +38,18 @@ namespace Parley.Core
                 ThrowIfDisposing();
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
                 var turnId = Guid.NewGuid();
-                var sink = new TurnSink(turnId, _host, lifetime.Token);
+                var journal = _binding is null ? null : new SessionJournal(_binding, _host);
+                var publication = new TurnSink.Publication(_host, journal);
+                var sink = new TurnSink(turnId, publication, lifetime.Token);
                 var started = new TurnStarted(turnId, request.Session);
-                await _host.PublishAsync(started).ConfigureAwait(false);
+                if (journal is null)
+                {
+                    await _host.PublishAsync(started).ConfigureAwait(false);
+                }
+                else
+                {
+                    await journal.StartAsync(started, request).ConfigureAwait(false);
+                }
 
                 var result = await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
                 await sink.FinishAsync(result).ConfigureAwait(false);
@@ -75,7 +90,7 @@ namespace Parley.Core
             {
                 return new TurnFinished(sink.TurnId, TurnStatus.Failed, exception.Code);
             }
-            catch (Exception)
+            catch (Exception exception) when (exception is not SessionPersistenceException)
             {
                 return new TurnFinished(sink.TurnId, TurnStatus.Failed, "backend_failure");
             }
