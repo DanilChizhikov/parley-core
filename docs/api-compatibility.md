@@ -29,3 +29,9 @@ An approval publishes `ApprovalRequested` and waits for the host decision. It pu
 `ISecretStore` is implemented by hosts using Windows Credential Manager, macOS Keychain or libsecret. A missing entry returns null. Secret values stay outside turns, events, project files and logs. `IFileSystem` and `IProcessRunner` establish platform seams. The stream caller owns an opened file and each process owns its redirected streams. Process environment entries override inherited values, with null indicating removal. Process disposal releases owned resources and terminates the child if it is still running.
 
 Run the included reference backend with `dotnet run --project src/Parley.Console -- hello`. Pass `--approve` before the prompt to allow the reference tool. The tool displays the result of a single approval decision.
+
+## Claude Code adapter API
+
+`Parley.Core.Claude.ClaudeCodeBackend` implements `IAgentBackend` with an injected `IProcessRunner`, `ClaudeOptions` and optional `ISecretStore`. It reuses a native process for sequential turns with the same session, working directory and permission mode. Supply `SessionContext.BackendSessionId` to resume a native conversation. A failed native turn is reported to the host and is safe to retry only when the caller can establish that the earlier turn had no side effects.
+
+`ClaudeAuthProfile` describes credential references and provider configuration. `ClaudeAuthCommands` provides status and delegates interactive authentication to `IClaudeInteractiveHost`. `IClaudeToolBridge` optionally supplies host tools over the native SDK MCP protocol. Host tools require an approval before invocation. Existing C01 signatures are unchanged.

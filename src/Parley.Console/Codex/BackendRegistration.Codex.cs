@@ -2,7 +2,7 @@ namespace Parley.ConsoleHost;
 
 internal static partial class BackendRegistration
 {
-    static partial void RegisterCodex(IDictionary<string, IConsoleBackend> backends)
+    private static partial void RegisterCodex(IDictionary<string, IConsoleBackend> backends)
     {
         var runner = new ConsoleProcessRunner();
         var codex = new CodexConsoleBackend(runner);
