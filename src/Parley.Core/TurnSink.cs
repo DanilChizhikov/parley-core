@@ -11,14 +11,14 @@ namespace Parley.Core
         private readonly SemaphoreSlim _eventGate = new(1);
         private bool _finished;
 
+        public Guid TurnId { get; }
+
         public TurnSink(Guid turnId, ISessionHost host, CancellationToken turnCancellation)
         {
             TurnId = turnId;
             _host = host;
             _turnCancellation = turnCancellation;
         }
-
-        public Guid TurnId { get; }
 
         public async ValueTask PublishAsync(BackendEvent message, CancellationToken cancellationToken)
         {

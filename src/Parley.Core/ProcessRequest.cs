@@ -5,13 +5,6 @@ namespace Parley.Core
 {
     public sealed class ProcessRequest
     {
-        public ProcessRequest(string fileName, IEnumerable<string> arguments, string workingDirectory)
-        {
-            FileName = fileName;
-            Arguments = new List<string>(arguments).AsReadOnly();
-            WorkingDirectory = workingDirectory;
-        }
-
         public string FileName { get; }
 
         public IReadOnlyList<string> Arguments { get; }
@@ -20,6 +13,13 @@ namespace Parley.Core
 
         public IReadOnlyDictionary<string, string?> Environment { get; } =
             new ReadOnlyDictionary<string, string?>(new Dictionary<string, string?>());
+
+        public ProcessRequest(string fileName, IEnumerable<string> arguments, string workingDirectory)
+        {
+            FileName = fileName;
+            Arguments = new List<string>(arguments).AsReadOnly();
+            WorkingDirectory = workingDirectory;
+        }
 
         public ProcessRequest WithEnvironment(IEnumerable<KeyValuePair<string, string?>> environment)
         {
