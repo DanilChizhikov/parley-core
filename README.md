@@ -22,6 +22,8 @@ dotnet run --project src/Parley.Console/Parley.Console.csproj --configuration De
 
 CI builds and runs tests in Release on Linux, macOS, and Windows. The test run uses local fixtures and requires no backend credentials.
 
+Use `parley run <backend> [options]` to start a registered adapter with tool approvals denied by default. Use `parley contract <backend> [options]` to exercise a real backend explicitly. Configure native CLI authentication or supply a reference to an OS credential when the adapter supports it. The console uses Windows Credential Manager, macOS Keychain or Linux Secret Service through `secret-tool`.
+
 The repository uses Git SHA-256. Source Link is disabled because the .NET 10 GitHub provider rejects 64-character revision IDs.
 
 ## GitHub Project scripts
