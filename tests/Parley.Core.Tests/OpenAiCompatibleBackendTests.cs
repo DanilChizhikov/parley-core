@@ -65,27 +65,22 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
-    [DataRow("missing", "{}", null, PermissionMode.Manual, 0)]
-    [DataRow("echo", "[]", null, PermissionMode.Manual, 0)]
-    [DataRow("echo", "{}", "[]", PermissionMode.AcceptEdits, 1)]
-    [DataRow("echo", "{}", null, PermissionMode.Plan, 0)]
-    public async Task ToolErrorsReturnToTheModelWithoutExecution(
-        string name, string arguments, string? updated, PermissionMode mode, int approvals)
+    [DataRow("missing", "{}", PermissionMode.Manual)]
+    [DataRow("echo", "[]", PermissionMode.Manual)]
+    [DataRow("echo", "{}", PermissionMode.Plan)]
+    public Task ToolErrorsReturnToTheModelWithoutExecution(string name, string arguments, PermissionMode mode)
     {
-        var call = ToolChunk(name, arguments);
-        using var handler = new ReplayHandler(call, Reply);
-        using var client = new HttpClient(handler);
-        var tools = new Echo();
-        var options = Options();
-        await using var backend = new OpenAiCompatibleBackend(options, client, null, tools);
-        var sink = new Sink { Decision = new ApprovalDecision(true, updated) };
+        var call = (Name: name, Arguments: arguments);
+        var approval = (Mode: mode, UpdatedArguments: (string?)null, ExpectedRequests: 0);
+        return AssertToolErrorAsync(call, approval);
+    }
 
-        await RunAsync(backend, sink, mode);
-
-        Assert.AreEqual(approvals, sink.Approvals.Count);
-        Assert.AreEqual(0, tools.Calls.Count);
-        Assert.IsTrue(sink.Events.OfType<ToolCompleted>().Single().IsError);
-        Assert.AreEqual(2, handler.Bodies.Count);
+    [TestMethod]
+    public Task InvalidApprovalArgumentsDoNotReachExecutor()
+    {
+        var call = (Name: "echo", Arguments: "{}");
+        var approval = (Mode: PermissionMode.AcceptEdits, UpdatedArguments: (string?)"[]", ExpectedRequests: 1);
+        return AssertToolErrorAsync(call, approval);
     }
 
     [TestMethod]
@@ -254,6 +249,28 @@ public sealed class OpenAiCompatibleBackendTests
     {
         var endpoint = new Uri("https://example.invalid/v1/");
         return new OpenAiCompatibleOptions(endpoint, "demo");
+    }
+
+    private static async Task AssertToolErrorAsync(
+        (string Name, string Arguments) invocation,
+        (PermissionMode Mode, string? UpdatedArguments, int ExpectedRequests) approval)
+    {
+        var call = ToolChunk(invocation.Name, invocation.Arguments);
+        using var handler = new ReplayHandler(call, Reply);
+        using var client = new HttpClient(handler);
+        var tools = new Echo();
+        var options = Options();
+        await using var backend = new OpenAiCompatibleBackend(options, client, null, tools);
+        var decision = new ApprovalDecision(true, approval.UpdatedArguments);
+        var sink = new Sink { Decision = decision };
+
+        await RunAsync(backend, sink, approval.Mode);
+
+        Assert.AreEqual(approval.ExpectedRequests, sink.Approvals.Count);
+        Assert.AreEqual(0, tools.Calls.Count);
+        var completed = sink.Events.OfType<ToolCompleted>().Single();
+        Assert.IsTrue(completed.IsError);
+        Assert.AreEqual(2, handler.Bodies.Count);
     }
 
     private static Task RunAsync(IAgentBackend backend, Sink sink, PermissionMode mode = PermissionMode.Manual)

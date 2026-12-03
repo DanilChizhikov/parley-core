@@ -236,8 +236,9 @@ namespace Parley.Core.OpenAi
             CancellationToken cancellationToken)
         {
             var window = Math.Max(2048, _options.ContextWindow);
-            var maxTokens = Math.Max(256, Math.Min(_options.MaxTokens, window / 2));
-            var messages = _history.Fit(request.System, request.Tools, (window, maxTokens));
+            var maxTokens = Math.Clamp(_options.MaxTokens, 256, window / 2);
+            var limits = (Window: window, MaxTokens: maxTokens);
+            var messages = _history.Fit(request.System, request.Tools, limits);
             var body = new JObject
             {
                 ["model"] = _options.Model,

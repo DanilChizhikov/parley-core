@@ -29,7 +29,8 @@ namespace Parley.Core.OpenAi
         {
             if (promptChars > 0 && promptTokens > 0)
             {
-                _charsPerToken = Math.Max(1.5, Math.Min(6.0, (double)promptChars / promptTokens));
+                var estimate = (double)promptChars / promptTokens;
+                _charsPerToken = Math.Clamp(estimate, 1.5, 6.0);
             }
         }
 
