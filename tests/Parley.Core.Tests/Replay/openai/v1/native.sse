@@ -1,0 +1,10 @@
+: heartbeat
+
+data: {"choices":[{"delta":{"reasoning_content":"план","content":"Привет 🌍","tool_calls":[{"index":0,"id":"call_echo","function":{"name":"echo","arguments":"{\"text\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"id":"call_echo","function":{"arguments":"\"before\"}"}}]}}]}
+data: {"usage":{"prompt_tokens":24,"completion_tokens":7},"choices":[]}
+
+data: [DONE]
+
+data: {"choices":[{"delta":{"content":"ignored"}}]}
