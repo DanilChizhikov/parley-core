@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Parley.Core.Tests" />
     <ProjectReference Include="../Parley.Core/Parley.Core.csproj" />
   </ItemGroup>
 </Project>

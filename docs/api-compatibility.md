@@ -10,6 +10,8 @@
 
 Core compiles against .NET Standard 2.1 using C# 9. Its public contracts expose only BCL and core types. Unity integration is verified as part of the Unity migration.
 
+Adapters use Newtonsoft.Json 13.0.2 as a runtime dependency. Unity hosts supply it through `com.unity.nuget.newtonsoft-json` 3.2.1, which includes assembly version 13.0.0.0. .NET consumers receive it as a transitive package dependency.
+
 ## Public API versioning
 
 Public signatures, event payloads, event ordering, state transitions and cancellation behavior are covered by SemVer. Use a patch version for compatible fixes, a minor version for compatible additions, and a major version for a breaking change after 1.0. Before 1.0, announce breaking changes in a minor version. Adding required interface members, removing a target or changing an event's meaning is breaking. Use new interfaces or optional capabilities to extend existing host contracts. Consumers should handle new event types and enum values. Session file schema versions are independent of the assembly and package version.
