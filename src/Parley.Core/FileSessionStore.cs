@@ -15,9 +15,11 @@ namespace Parley.Core
 
         public FileSessionStore(string projectRoot)
         {
-            var root = Path.GetFullPath(projectRoot);
-            _directory = Path.Combine(root, ".parley", "sessions");
+            ProjectRoot = Path.GetFullPath(projectRoot);
+            _directory = Path.Combine(ProjectRoot, ".parley", "sessions");
         }
+
+        internal string ProjectRoot { get; }
 
         public async ValueTask<SessionMetadata> CreateAsync(SessionCreateRequest request, CancellationToken cancellationToken)
         {

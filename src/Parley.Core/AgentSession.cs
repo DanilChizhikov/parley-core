@@ -37,6 +37,13 @@ namespace Parley.Core
             {
                 ThrowIfDisposing();
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+                var access = (_binding?.Store as SessionAccess.BoundSessionStore)?.Access;
+                if (access is not null)
+                {
+                    await access.EnsureWritableAsync(lifetime.Token).ConfigureAwait(false);
+                }
+
+                await using var ownership = access is null ? null : new SessionOwnershipWatch(access, lifetime);
                 var turnId = Guid.NewGuid();
                 var journal = _binding is null ? null : new SessionJournal(_binding, _host, lifetime);
                 var publication = new TurnSink.Publication(_host, journal);
@@ -49,6 +56,11 @@ namespace Parley.Core
                 else
                 {
                     await journal.StartAsync(started, request).ConfigureAwait(false);
+                }
+
+                if (access is not null)
+                {
+                    await access.EnsureWritableAsync().ConfigureAwait(false);
                 }
 
                 var result = await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
