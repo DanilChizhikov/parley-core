@@ -1,0 +1,336 @@
+using System.Text.Json.Nodes;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using NSubstitute;
+using Parley.Core.Codex;
+
+namespace Parley.Core.Tests;
+
+[TestClass]
+public sealed class CodexBackendTests
+{
+    [TestMethod]
+    [DataRow(false, null, "decline")]
+    [DataRow(true, null, "accept")]
+    [DataRow(true, "{\"command\":\"ls\"}", "decline")]
+    public async Task ReplaysInterleavedTurnAndPreservesRequestIds(bool allow, string? update, string nativeDecision)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        for (var i = 3; i <= 11; i++)
+        {
+            process.Send(lines[i]);
+        }
+
+        var unknown = await process.ReceiveAsync(token);
+        Assert.AreEqual("10", unknown["id"]!.GetValue<string>());
+        Assert.AreEqual(-32601, unknown["error"]!["code"]!.GetValue<int>());
+        var decision = new ApprovalDecision(allow, update);
+        host.Approval.SetResult(decision);
+        var denial = await process.ReceiveAsync(token);
+        Assert.AreEqual(10, denial["id"]!.GetValue<int>());
+        Assert.AreEqual(nativeDecision, denial["result"]!["decision"]!.GetValue<string>());
+        process.Send(lines[12]);
+        process.Send(lines[13]);
+        var answer = await process.ReceiveAsync(token);
+        Assert.AreEqual("question-1", answer["id"]!.GetValue<string>());
+        Assert.AreEqual("Blue", answer["result"]!["answers"]!["color"]!["answers"]![0]!.GetValue<string>());
+        process.Send(lines[14]);
+        process.Send(lines[15]);
+
+        var finished = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(message => message.Event).ToArray();
+        CollectionAssert.AreEqual(new[] { "Hello ", "world" }, events.OfType<TextDelta>().Select(delta => delta.Text).ToArray());
+        Assert.IsTrue(events.Contains(new UsageReported(12, 3)));
+        Assert.IsTrue(events.Contains(new ToolCompleted("cmd-example", "/example")));
+        Assert.IsFalse(process.Terminated);
+        Assert.IsTrue(process.InputClosed);
+        Assert.IsTrue(process.Disposed);
+        Assert.IsTrue(process.ErrorDrained);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CancellationInterruptsActiveTurnAndSettlesApproval(bool approval)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var deadline = new CancellationTokenSource(timeout);
+        using var cancellation = new CancellationTokenSource();
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("interrupted");
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var request = Turn("thread-example");
+        var running = session.RunTurnAsync(request, cancellation.Token);
+        var replay = new OpeningReplay(process, lines);
+        await OpenThreadAsync(replay, deadline.Token, resume: true);
+        await ExpectMethodAsync(process, "turn/start", deadline.Token);
+        process.Send(lines[3]);
+        if (approval)
+        {
+            process.Send(lines[4]);
+            await host.ApprovalStarted.Task.WaitAsync(deadline.Token);
+        }
+
+        cancellation.Cancel();
+        var interrupt = await ExpectMethodAsync(process, "turn/interrupt", deadline.Token);
+        Assert.AreEqual("turn-example", interrupt["params"]!["turnId"]!.GetValue<string>());
+        process.Send(lines[5]);
+        process.Send(lines[6]);
+        var finished = await running.WaitAsync(deadline.Token);
+        Assert.AreEqual(TurnStatus.Cancelled, finished.Status);
+        Assert.AreEqual(approval, host.Events.OfType<ApprovalSettled>().Any(settlement => settlement.Outcome == ApprovalOutcome.Cancelled));
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    public async Task UnsupportedPermissionModeDoesNotStartProcess()
+    {
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn() with { Mode = PermissionMode.FullAuto };
+        var finished = await session.RunTurnAsync(request, CancellationToken.None);
+        Assert.AreEqual("codex_permission_mode_unsupported", finished.ErrorCode);
+        Assert.IsNull(process.Request);
+    }
+
+    [TestMethod]
+    public async Task ResumeErrorProducesStableCodeAndCleansUp()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn("missing-thread");
+        var running = session.RunTurnAsync(request, deadline.Token);
+        var lines = CodexReplay.Load("failed");
+        var replay = new OpeningReplay(process, lines);
+        await OpenThreadAsync(replay, deadline.Token, resume: true);
+        var finished = await running;
+        Assert.AreEqual("codex_resume_failed", finished.ErrorCode);
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    public async Task PrematureProcessExitProducesStableCode()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, deadline.Token);
+        await ExpectMethodAsync(process, "initialize", deadline.Token);
+        process.Exit(2);
+        var finished = await running;
+        Assert.AreEqual("codex_process_exited", finished.ErrorCode);
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    public async Task NativeResolutionClearsBlockingHostDecisionBeforeTerminalEvent()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("resolved");
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[4]);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+        process.Send(lines[5]);
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        process.Send(lines[8]);
+        var finished = await running.WaitAsync(token);
+        var settled = host.Events.OfType<ApprovalSettled>().Single();
+        Assert.AreEqual(ApprovalOutcome.Cancelled, settled.Outcome);
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+    }
+
+    [TestMethod]
+    public async Task CancellationTerminatesProcessWhenInterruptHasNoTerminalNotification()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource();
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("interrupted");
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, cancellation.Token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        cancellation.Cancel();
+        await ExpectMethodAsync(process, "turn/interrupt", token);
+        process.Send(lines[5]);
+        var finished = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Cancelled, finished.Status);
+        Assert.IsTrue(process.Terminated);
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    [DataRow("0.161.0", false)]
+    [DataRow("0.162.0", true)]
+    public async Task ApiKeyModeRequiresEphemeralCredentialsBeforeReadingSecret(string version, bool supported)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var versionProcess = new CodexReplay();
+        versionProcess.Send("codex-cli " + version);
+        versionProcess.Exit(0);
+        var server = new CodexReplay();
+        var runner = Substitute.For<IProcessRunner>();
+        var first = ValueTask.FromResult<IRunningProcess>(versionProcess);
+        var second = ValueTask.FromResult<IRunningProcess>(server);
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(first, second);
+        var secret = Guid.NewGuid().ToString("N");
+        var store = Substitute.For<ISecretStore>();
+        store.GetAsync("example", Arg.Any<CancellationToken>()).Returns(secret);
+        var home = new TemporaryHome(Path.GetTempPath());
+        var profile = new CodexApiKey("example", store, home);
+        var options = new CodexOptions(ApiKey: profile);
+        var backend = new CodexBackend(runner, options);
+        var host = new TurnHost();
+        await using (var session = new AgentSession(backend, host))
+        {
+            var request = Turn();
+            var running = session.RunTurnAsync(request, token);
+            if (supported)
+            {
+                await ExpectMethodAsync(server, "initialize", token);
+                server.Send("""{"id":1,"result":{}}""");
+                await ExpectMethodAsync(server, "initialized", token);
+                var login = await ExpectMethodAsync(server, "account/login/start", token);
+                Assert.IsTrue(login["params"]!["apiKey"]!.GetValue<string>() == secret);
+                server.Send("""{"id":2,"error":{"code":-32600,"message":"Synthetic rejection"}}""");
+                var finished = await running.WaitAsync(token);
+                Assert.AreEqual("codex_auth_failed", finished.ErrorCode);
+            }
+            else
+            {
+                var finished = await running.WaitAsync(token);
+                Assert.AreEqual("codex_api_key_version_unsupported", finished.ErrorCode);
+                _ = store.DidNotReceive().GetAsync("example", Arg.Any<CancellationToken>());
+            }
+        }
+
+        foreach (var call in runner.ReceivedCalls())
+        {
+            var request = (ProcessRequest)call.GetArguments()[0]!;
+            Assert.AreEqual(home.DirectoryPath, request.Environment["CODEX_HOME"]);
+            Assert.IsFalse(request.Arguments.Contains(secret));
+            Assert.IsFalse(request.Environment.Values.Contains(secret));
+            if (request.Arguments[0] == "app-server")
+            {
+                CollectionAssert.AreEqual(new[] { "app-server", "-c", "cli_auth_credentials_store=ephemeral" }, request.Arguments.ToArray());
+            }
+        }
+
+        Assert.IsTrue(home.Disposed);
+    }
+
+    private static async Task OpenThreadAsync(CodexReplay process, string[] lines, CancellationToken token)
+    {
+        var replay = new OpeningReplay(process, lines);
+        await OpenThreadAsync(replay, token, resume: false);
+    }
+
+    private static async Task OpenThreadAsync(OpeningReplay replay, CancellationToken token, bool resume)
+    {
+        var process = replay.Process;
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send(replay.Lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(replay.Lines[1]);
+        var method = resume ? "thread/resume" : "thread/start";
+        await ExpectMethodAsync(process, method, token);
+        process.Send(replay.Lines[2]);
+    }
+
+    private static async Task<JsonObject> ExpectMethodAsync(CodexReplay process, string method, CancellationToken token)
+    {
+        var message = await process.ReceiveAsync(token);
+        Assert.AreEqual(method, message["method"]!.GetValue<string>());
+        return message;
+    }
+
+    private static AgentSession CreateSession(CodexReplay process, TurnHost host)
+    {
+        var options = new CodexOptions();
+        var backend = new CodexBackend(process, options);
+        return new AgentSession(backend, host);
+    }
+
+    private static TurnRequest Turn(string? threadId = null)
+    {
+        var sessionId = Guid.NewGuid();
+        var context = new SessionContext(sessionId, "/example", threadId);
+        return new TurnRequest("Say hello", context);
+    }
+
+    private sealed record OpeningReplay(CodexReplay Process, string[] Lines);
+
+    private sealed class TemporaryHome(string directory) : ICodexTemporaryHome
+    {
+        public string DirectoryPath { get; } = directory;
+        public bool Disposed { get; private set; }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class TurnHost : ISessionHost
+    {
+        public List<SessionEvent> Events { get; } = [];
+        public TaskCompletionSource ApprovalStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource TextReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<ApprovalDecision> Approval { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool HoldFirstApproval { get; init; }
+
+        public ValueTask PublishAsync(SessionEvent message)
+        {
+            Events.Add(message);
+            if (message is BackendEventReceived { Event: TextDelta })
+            {
+                TextReceived.TrySetResult();
+            }
+
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<ApprovalDecision> RequestApprovalAsync(ApprovalRequest request, CancellationToken cancellationToken)
+        {
+            if (HoldFirstApproval && ApprovalStarted.TrySetResult())
+            {
+                return new ValueTask<ApprovalDecision>(Approval.Task);
+            }
+
+            var decision = new ApprovalDecision(true, "{\"answers\":{\"color\":[\"Blue\"]}}");
+            return ValueTask.FromResult(decision);
+        }
+    }
+}

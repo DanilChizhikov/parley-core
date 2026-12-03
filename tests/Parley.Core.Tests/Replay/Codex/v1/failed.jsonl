@@ -1,0 +1,3 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}
+{"id":3,"error":{"code":-32602,"message":"Synthetic thread error"}}

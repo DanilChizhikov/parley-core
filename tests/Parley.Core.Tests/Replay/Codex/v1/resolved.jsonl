@@ -1,0 +1,9 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}
+{"id":3,"result":{"thread":{"id":"thread-example"},"model":"example-model"}}
+{"id":4,"result":{"turn":{"id":"turn-example","status":"inProgress"}}}
+{"id":"7","method":"item/tool/requestUserInput","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"input-example","isBlocking":false,"questions":[]}}
+{"method":"serverRequest/resolved","params":{"threadId":"thread-example","requestId":7}}
+{"method":"serverRequest/resolved","params":{"threadId":"thread-example","requestId":"7"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"text-1","delta":"Continued."}}
+{"method":"turn/completed","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"completed"}}}
