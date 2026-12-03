@@ -16,6 +16,8 @@ Public signatures, event payloads, event ordering, state transitions and cancell
 
 ## Turn contract
 
+`PermissionMode`, `ApprovalOutcome` and `TurnStatus` use `byte` as their underlying type, with explicit member values starting at zero in declaration order. This changes their previous implicit `int` underlying type; consumers compiled against the earlier contracts must rebuild. Member names and numeric values are unchanged.
+
 Create one `AgentSession` per backend instance. The session owns backend disposal and accepts one turn at a time. Supply the project/worktree working directory and optional resumable backend session ID in `SessionContext`. Adapters that start a new native session can report its ID with `BackendSessionStarted`.
 
 `TurnStarted` precedes adapter output. Adapters await sink calls and keep them within the lifetime of `RunTurnAsync`. Delivery to the host is serialized. Await a published event to establish its ordering relative to later calls. The host completes publication once it has accepted an event and dispatches to its UI thread as required. The host must keep publication available through terminal delivery even if the turn is cancelled.

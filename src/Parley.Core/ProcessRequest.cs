@@ -1,48 +1,8 @@
-using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace Parley.Core
 {
-    public interface ISecretStore
-    {
-        ValueTask<string?> GetAsync(string key, CancellationToken cancellationToken);
-
-        ValueTask SetAsync(string key, string value, CancellationToken cancellationToken);
-
-        ValueTask DeleteAsync(string key, CancellationToken cancellationToken);
-    }
-
-    public interface IFileSystem
-    {
-        string GetFullPath(string path, string basePath);
-
-        ValueTask<Stream> OpenAsync(FileOpenRequest request, CancellationToken cancellationToken);
-    }
-
-    public sealed record FileOpenRequest(string Path, FileMode Mode, FileAccess Access);
-
-    public interface IProcessRunner
-    {
-        ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken);
-    }
-
-    public interface IRunningProcess : IAsyncDisposable
-    {
-        Stream StandardInput { get; }
-
-        Stream StandardOutput { get; }
-
-        Stream StandardError { get; }
-
-        ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken);
-
-        ValueTask TerminateAsync(CancellationToken cancellationToken);
-    }
-
     public sealed class ProcessRequest
     {
         public ProcessRequest(string fileName, IEnumerable<string> arguments, string workingDirectory)
