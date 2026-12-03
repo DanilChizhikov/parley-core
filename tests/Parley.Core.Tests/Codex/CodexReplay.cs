@@ -6,6 +6,10 @@ namespace Parley.Core.Tests;
 
 internal sealed class CodexReplay : IRunningProcess, IProcessRunner
 {
+    private readonly Channel<string> _clientLines = Channel.CreateUnbounded<string>();
+    private readonly ReplayOutput _output = new();
+    private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public Stream StandardInput { get; }
     public Stream StandardOutput => _output;
     public Stream StandardError { get; } = new MemoryStream(new byte[128 * 1024]);
@@ -14,10 +18,6 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
     public bool Disposed { get; private set; }
     public bool ErrorDrained { get; private set; }
     public bool InputClosed { get; private set; }
-
-    private readonly Channel<string> _clientLines = Channel.CreateUnbounded<string>();
-    private readonly ReplayOutput _output = new();
-    private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public CodexReplay()
     {
