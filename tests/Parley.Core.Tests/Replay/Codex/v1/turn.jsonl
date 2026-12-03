@@ -1,0 +1,16 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}
+{"id":3,"result":{"thread":{"id":"thread-example"},"model":"example-model"}}
+{"method":"turn/started","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"other-thread","turnId":"turn-example","itemId":"text-1","delta":"foreign"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"text-1","delta":"Hello "}}
+{"id":4,"result":{"turn":{"id":"turn-example","status":"inProgress"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"text-1","delta":"world"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"reason-1","delta":"Consider input"}}
+{"method":"item/started","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"cmd-example","type":"commandExecution","command":"pwd","cwd":"/example","status":"inProgress"}}}
+{"id":10,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"cmd-example","command":"pwd","cwd":"/example"}}
+{"id":"10","method":"example/unknown","params":{"threadId":"thread-example","turnId":"turn-example"}}
+{"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"cmd-example","type":"commandExecution","aggregatedOutput":"/example","exitCode":0,"status":"completed"}}}
+{"id":"question-1","method":"item/tool/requestUserInput","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"input-example","questions":[{"id":"color","header":"Color","question":"Choose a color","options":[{"label":"Blue","description":"Use blue"}]}]}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-example","turnId":"turn-example","tokenUsage":{"last":{"inputTokens":12,"outputTokens":3},"total":{"inputTokens":12,"outputTokens":3}}}}
+{"method":"turn/completed","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"completed"}}}
