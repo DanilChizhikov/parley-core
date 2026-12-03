@@ -3,7 +3,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
-const markerPattern = /^<!-- pr-review:v1 base=([a-f0-9]{40}) head=([a-f0-9]{40}) request=(\d+)(?: verdict=(clean|issues))? -->\n/;
+const markerPattern = /^<!-- pr-review:v1 base=([a-f0-9]{40}(?:[a-f0-9]{24})?) head=([a-f0-9]{40}(?:[a-f0-9]{24})?) request=(\d+)(?: verdict=(clean|issues))? -->\n/;
+const shaPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const commands = {
   '/review': { retry: false, mode: 'deepseek' },
   '/free-review': { retry: false, mode: 'free' },
@@ -66,7 +67,7 @@ function ignored(path) {
 function snapshot(options) {
   const { pr, previous, execute = git, fetch = true } = options;
   const commits = [pr.base.sha, pr.head.sha, ...(previous ? [previous.base, previous.head] : [])];
-  if (commits.some(sha => !/^[a-f0-9]{40}$/.test(sha))) throw new ReviewError('Некорректный SHA коммита.');
+  if (commits.some(sha => !shaPattern.test(sha))) throw new ReviewError('Некорректный SHA коммита.');
   if (fetch) execute(['fetch', '--no-tags', 'origin', ...new Set(commits)]);
   const base = execute(['merge-base', pr.base.sha, pr.head.sha]).trim();
   const ranges = [`${base}..${pr.head.sha}`];
@@ -139,7 +140,7 @@ function rebasedHead(execute, base, head) {
     output = String(error.stdout ?? '');
   }
   const tree = output.split('\n')[0].trim();
-  return /^[a-f0-9]{40}$/.test(tree) ? tree : head;
+  return shaPattern.test(tree) ? tree : head;
 }
 
 function search(execute, args) {
