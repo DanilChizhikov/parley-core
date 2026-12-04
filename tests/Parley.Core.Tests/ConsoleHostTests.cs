@@ -8,6 +8,17 @@ namespace Parley.Core.Tests;
 public sealed class ConsoleHostTests
 {
     [TestMethod]
+    public void RegistersAllConsoleBackends()
+    {
+        var backends = BackendRegistration.Create();
+
+        backends.Should().HaveCount(3);
+        backends["claude"].Should().BeOfType<ClaudeConsoleBackend>();
+        backends["codex"].Should().BeOfType<CodexConsoleBackend>();
+        backends["openai"].Should().BeOfType<OpenAiConsoleBackend>();
+    }
+
+    [TestMethod]
     public async Task ProcessRedirectsStreamsAndAppliesEnvironmentAndDirectory()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
