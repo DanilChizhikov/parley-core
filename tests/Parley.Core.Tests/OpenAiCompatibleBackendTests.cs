@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Parley.ConsoleHost;
 using Parley.Core.OpenAi;
@@ -392,6 +393,137 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ColdResumeReusesToolRoundsWithoutToolPolicy(bool textTools)
+    {
+        var directory = Directory.CreateTempSubdirectory("parley-openai-resume-");
+        try
+        {
+            var binding = await BindAsync(directory);
+            var options = Options() with { TextToolCalls = textTools };
+            var fixture = textTools ? "fallback.ndjson" : "native.sse";
+            var replay = await ReadReplayAsync(fixture);
+            using var handler = new ReplayHandler(replay.TrimEnd(), Reply, Reply);
+            using var client = new HttpClient(handler);
+            var tools = new Echo { Result = "unique diagnostic result" };
+            var backend = new OpenAiCompatibleBackend(options, client, null, tools);
+            var context = binding.Metadata.CreateContext();
+            var first = new TurnRequest("initial prompt", context);
+            var next = new TurnRequest("follow-up", context);
+
+            await CompleteBoundTurnAsync(backend, binding, first);
+            var reopened = new OpenAiCompatibleBackend(options, client);
+            await CompleteBoundTurnAsync(reopened, binding, next);
+
+            var warm = JsonNode.Parse(handler.Bodies[1])!["messages"]!.AsArray();
+            var cold = JsonNode.Parse(handler.Bodies[2])!["messages"]!.AsArray();
+            Assert.IsTrue(JsonNode.DeepEquals(warm[1], cold[1]));
+            Assert.IsTrue(JsonNode.DeepEquals(warm[2], cold[2]));
+            Assert.IsTrue(JsonNode.DeepEquals(warm[3], cold[3]));
+            StringAssert.Contains(cold[3]!["content"]!.GetValue<string>(), "unique diagnostic result");
+            Assert.AreEqual(textTools ? "user" : "tool", cold[3]!["role"]!.GetValue<string>());
+            if (!textTools)
+            {
+                Assert.AreEqual("call_echo", cold[3]!["tool_call_id"]!.GetValue<string>());
+            }
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ImagePayloadIsTransientAndUsesVisionSetting(bool vision)
+    {
+        var directory = Directory.CreateTempSubdirectory("parley-openai-image-");
+        try
+        {
+            var binding = await BindAsync(directory);
+            var options = Options() with { Vision = vision };
+            using var handler = new ReplayHandler(Reply, Reply);
+            using var client = new HttpClient(handler);
+            var backend = new OpenAiCompatibleBackend(options, client);
+            var image = new TurnImage("image/png", "parley image fixture"u8.ToArray());
+            var context = binding.Metadata.CreateContext();
+            var first = new TurnRequest(string.Empty, context) { Images = [image] };
+            await CompleteBoundTurnAsync(backend, binding, first);
+
+            var reopened = new OpenAiCompatibleBackend(options, client);
+            var next = new TurnRequest("follow-up", context);
+            await CompleteBoundTurnAsync(reopened, binding, next);
+
+            var data = "cGFybGV5IGltYWdlIGZpeHR1cmU=";
+            var initial = JsonNode.Parse(handler.Bodies[0])!["messages"]![1]!["content"]!;
+            if (vision)
+            {
+                Assert.AreEqual("data:image/png;base64," + data, initial[1]!["image_url"]!["url"]!.GetValue<string>());
+            }
+            else
+            {
+                StringAssert.Contains(initial.GetValue<string>(), "vision is off");
+            }
+
+            StringAssert.Contains(handler.Bodies[1], "1 image attachment(s) unavailable");
+            Assert.IsFalse(handler.Bodies[1].Contains(data, StringComparison.Ordinal));
+            var history = Path.Combine(directory.FullName, ".parley", "sessions", binding.Metadata.Id.ToString("D"), "messages.jsonl");
+            var transcript = await File.ReadAllTextAsync(history);
+            StringAssert.Contains(transcript, "\"imageCount\":1");
+            Assert.IsFalse(transcript.Contains(data, StringComparison.Ordinal));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ColdCompactionRestoresLegacyTextAndDropsIncompleteTurns()
+    {
+        var directory = Directory.CreateTempSubdirectory("parley-openai-compact-");
+        try
+        {
+            var binding = await BindAsync(directory);
+            var turn = Guid.NewGuid();
+            var legacy = new SessionRecord[]
+            {
+                new("turn_started", turn) { Prompt = "old prompt", Mode = "Manual" },
+                new("text", turn) { Text = "old response" },
+                new("turn_finished", turn) { Status = "Completed" },
+                new("turn_started", Guid.NewGuid()) { Prompt = "unfinished prompt", Mode = "Manual" }
+            };
+            for (var i = 0; i < legacy.Length; i++)
+            {
+                await binding.Store.AppendAsync(binding.Metadata.Id, legacy[i], default);
+            }
+
+            using var handler = new ReplayHandler(Reply, Reply);
+            using var client = new HttpClient(handler);
+            var options = Options();
+            var context = binding.Metadata.CreateContext();
+            var compact = new TurnRequest("/compact", context);
+            var backend = new OpenAiCompatibleBackend(options, client);
+            await CompleteBoundTurnAsync(backend, binding, compact);
+
+            var next = new TurnRequest("after compacting", context);
+            var reopened = new OpenAiCompatibleBackend(options, client);
+            await CompleteBoundTurnAsync(reopened, binding, next);
+
+            StringAssert.Contains(handler.Bodies[0], "old response");
+            Assert.IsFalse(handler.Bodies[0].Contains("unfinished prompt", StringComparison.Ordinal));
+            StringAssert.Contains(handler.Bodies[1], "Summary of our earlier conversation");
+            Assert.IsFalse(handler.Bodies[1].Contains("old response", StringComparison.Ordinal));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [TestMethod]
     public async Task PersistentTurnDoesNotWriteCredentialOrBackendConfiguration()
     {
         var directory = Directory.CreateTempSubdirectory("parley-openai-session-");
@@ -438,6 +570,23 @@ public sealed class OpenAiCompatibleBackendTests
     {
         var endpoint = new Uri("https://example.invalid/v1/");
         return new OpenAiCompatibleOptions(endpoint, "demo");
+    }
+
+    private static async Task<SessionBinding> BindAsync(DirectoryInfo directory)
+    {
+        var store = new FileSessionStore(directory.FullName, ConsoleFileSystem.Instance);
+        var snapshot = new SessionCapabilitySnapshot([], []);
+        var configuration = new SessionCreateRequest(directory.FullName, "openai", snapshot);
+        var metadata = await store.CreateAsync(configuration, default);
+        return new SessionBinding(store, metadata);
+    }
+
+    private static async Task CompleteBoundTurnAsync(IAgentBackend backend, SessionBinding binding, TurnRequest request)
+    {
+        var host = new ApprovingHost();
+        await using var session = new AgentSession(backend, host, binding);
+        var result = await session.RunTurnAsync(request, default);
+        Assert.AreEqual(TurnStatus.Completed, result.Status, result.ErrorCode);
     }
 
     private static async Task AssertToolErrorAsync(

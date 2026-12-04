@@ -57,7 +57,7 @@ namespace Parley.Core.Claude
                 }
 
                 var transport = _transport!;
-                var user = ClaudeWire.UserMessage(request.Prompt, _sessionId);
+                var user = ClaudeWire.UserMessage(request, _sessionId);
                 var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge);
                 var turn = new ClaudeTurn(transport, sink, toolPolicy);
                 cancellationToken.ThrowIfCancellationRequested();

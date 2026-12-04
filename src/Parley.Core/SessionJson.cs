@@ -93,7 +93,8 @@ namespace Parley.Core
 
         private static bool IsValid(SessionRecord record) => record.TurnId != Guid.Empty && (record.Kind switch
         {
-            "turn_started" => record.Prompt is not null && IsName<PermissionMode>(record.Mode),
+            "turn_started" => record.Prompt is not null && IsName<PermissionMode>(record.Mode) &&
+                (record.ImageCount is null or > 0),
             "text" => record.Text is not null,
             "tool_started" or "approval_requested" => record.CallId is not null && record.Tool is not null && record.ArgumentsJson is not null,
             "tool_input" => record.CallId is not null && record.ArgumentsJson is not null,
@@ -102,6 +103,7 @@ namespace Parley.Core
             "backend_session_pending" => record.BackendSessionId is not null && record.GovernedSnapshot is not null,
             "notice" => record.Code is not null && record.Text is not null,
             "usage" => record.InputTokens.HasValue && record.OutputTokens.HasValue,
+            "openai_round" => !string.IsNullOrEmpty(record.Result),
             "approval_settled" => record.CallId is not null && IsName<ApprovalOutcome>(record.Status),
             "turn_finished" => IsName<TurnStatus>(record.Status),
             "error" => !string.IsNullOrWhiteSpace(record.Code),
@@ -198,7 +200,7 @@ namespace Parley.Core
         private static JTokenType RecordFieldType(string name) => name switch
         {
             "isError" => JTokenType.Boolean,
-            "inputTokens" or "outputTokens" => JTokenType.Integer,
+            "imageCount" or "inputTokens" or "outputTokens" => JTokenType.Integer,
             _ => JTokenType.String
         };
 

@@ -1,3 +1,4 @@
+using System;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -7,10 +8,28 @@ namespace Parley.Core.Claude
     {
         internal static string Serialize(JToken message) => message.ToString(Formatting.None);
 
-        internal static JObject UserMessage(string prompt, string? sessionId)
+        internal static JObject UserMessage(TurnRequest request, string? sessionId)
         {
-            var text = new JObject { ["type"] = "text", ["text"] = prompt };
-            var content = new JArray(text);
+            var content = new JArray();
+            for (var i = 0; i < request.Images.Count; i++)
+            {
+                var image = request.Images[i];
+                var source = new JObject
+                {
+                    ["type"] = "base64",
+                    ["media_type"] = image.MediaType,
+                    ["data"] = Convert.ToBase64String(image.Data.Span)
+                };
+                var part = new JObject { ["type"] = "image", ["source"] = source };
+                content.Add(part);
+            }
+
+            if (request.Prompt.Length != 0 || content.Count == 0)
+            {
+                var text = new JObject { ["type"] = "text", ["text"] = request.Prompt };
+                content.Add(text);
+            }
+
             return new JObject
             {
                 ["type"] = "user",

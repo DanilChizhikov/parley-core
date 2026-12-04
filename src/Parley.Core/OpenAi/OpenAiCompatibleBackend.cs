@@ -64,14 +64,21 @@ namespace Parley.Core.OpenAi
             BeginTurn(request.Session.Id);
             try
             {
-                if (!_loadedHistory && request.ToolPolicy is { } persisted)
+                if (!_loadedHistory)
                 {
-                    await _history.RestoreAsync(persisted.Access, cancellationToken).ConfigureAwait(false);
+                    var history = sink is TurnSink { IsPersistent: true } bound
+                        ? bound.ReadHistoryAsync(cancellationToken)
+                        : request.ToolPolicy?.Access.ReadHistoryAsync(cancellationToken: cancellationToken);
+                    if (history is not null)
+                    {
+                        await _history.RestoreAsync(history, cancellationToken).ConfigureAwait(false);
+                    }
+
                     _loadedHistory = true;
                 }
 
                 var secret = await ResolveSecretAsync(cancellationToken).ConfigureAwait(false);
-                if (request.Prompt.Trim() == "/compact")
+                if (request.Images.Count == 0 && request.Prompt.Trim() == "/compact")
                 {
                     await CompactAsync(sink, secret, cancellationToken).ConfigureAwait(false);
                     return;
@@ -169,7 +176,8 @@ namespace Parley.Core.OpenAi
             CancellationToken cancellationToken)
         {
             var initialCount = _history.Groups.Count;
-            _history.Add("user", turn.Request.Prompt);
+            var user = CreateUserMessage(turn.Request);
+            _history.Add(user);
             try
             {
                 var system = _options.TextToolCalls
@@ -206,6 +214,31 @@ namespace Parley.Core.OpenAi
 
                 throw;
             }
+        }
+
+        private JObject CreateUserMessage(TurnRequest request)
+        {
+            if (request.Images.Count == 0)
+            {
+                return OpenAiHistory.Message("user", request.Prompt);
+            }
+
+            if (!_options.Vision)
+            {
+                var prompt = $"{request.Prompt}\n\n[{request.Images.Count} image attachment(s) omitted: vision is off.]";
+                return OpenAiHistory.Message("user", prompt);
+            }
+
+            var text = new JObject { ["type"] = "text", ["text"] = request.Prompt };
+            var parts = new JArray(text);
+            for (var i = 0; i < request.Images.Count; i++)
+            {
+                var source = new JObject { ["url"] = request.Images[i].ToDataUrl() };
+                var part = new JObject { ["type"] = "image_url", ["image_url"] = source };
+                parts.Add(part);
+            }
+
+            return new JObject { ["role"] = "user", ["content"] = parts };
         }
 
         private async Task CompactAsync(IAgentSink sink, string? secret, CancellationToken cancellationToken)
@@ -402,6 +435,13 @@ namespace Parley.Core.OpenAi
 
                     _history.Groups.Add(group);
                 }
+            }
+
+            if (context.Sink is TurnSink { IsPersistent: true } bound)
+            {
+                var messages = new JArray(group);
+                var serialized = messages.ToString(Formatting.None);
+                await bound.CommitOpenAiRoundAsync(serialized, cancellationToken).ConfigureAwait(false);
             }
         }
 

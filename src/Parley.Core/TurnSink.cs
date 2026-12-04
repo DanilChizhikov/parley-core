@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -116,6 +117,23 @@ namespace Parley.Core
                 EnsureActive();
                 await RecordActivityAsync().ConfigureAwait(false);
                 await _publication.Journal!.CommitBackendSessionAsync(started, TurnId).ConfigureAwait(false);
+            }
+            finally
+            {
+                _eventGate.Release();
+            }
+        }
+
+        internal IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(CancellationToken cancellationToken) =>
+            _publication.Journal!.ReadHistoryAsync(cancellationToken);
+
+        internal async ValueTask CommitOpenAiRoundAsync(string messages, CancellationToken cancellationToken)
+        {
+            await _eventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureActive();
+                await _publication.Journal!.CommitOpenAiRoundAsync(TurnId, messages).ConfigureAwait(false);
             }
             finally
             {
