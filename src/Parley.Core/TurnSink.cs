@@ -6,14 +6,14 @@ namespace Parley.Core
 {
     internal sealed class TurnSink : IAgentSink
     {
-        private readonly Publication _publication;
+        private readonly TurnPublication _publication;
         private readonly CancellationToken _turnCancellation;
         private readonly SemaphoreSlim _eventGate = new(1);
         private bool _finished;
 
         public Guid TurnId { get; }
 
-        public TurnSink(Guid turnId, Publication publication, CancellationToken turnCancellation)
+        public TurnSink(Guid turnId, TurnPublication publication, CancellationToken turnCancellation)
         {
             TurnId = turnId;
             _publication = publication;
@@ -126,12 +126,6 @@ namespace Parley.Core
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
             throw new OperationCanceledException(cancellationToken);
-        }
-
-        internal sealed record Publication(ISessionHost Host, SessionJournal? Journal)
-        {
-            public ValueTask PublishAsync(SessionEvent message, ApprovalDecision? decision = null) =>
-                Journal is null ? Host.PublishAsync(message) : Journal.PublishAsync(message, decision);
         }
     }
 }

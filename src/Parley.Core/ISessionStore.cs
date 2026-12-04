@@ -16,16 +16,4 @@ namespace Parley.Core
         IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(
             Guid sessionId, long position = 0, CancellationToken cancellationToken = default);
     }
-
-    public sealed record SessionHistoryEntry(long Position, SessionRecord Record);
-
-    public sealed record SessionBinding(ISessionStore Store, SessionMetadata Metadata);
-
-    public sealed class SessionPersistenceException : Exception
-    {
-        public SessionPersistenceException(Exception innerException)
-            : base("Could not persist the session transcript.", innerException)
-        {
-        }
-    }
 }

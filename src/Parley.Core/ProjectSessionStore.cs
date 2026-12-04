@@ -87,13 +87,13 @@ namespace Parley.Core
             var current = _files.Read();
             if (expected is not null && current != expected)
             {
-                var reader = new SessionAccess.State(metadata, current, null);
+                var reader = new SessionAccessState(metadata, current, null);
                 return new SessionAccess(this, _store, reader);
             }
 
             if (current is not null && IsLive(current) && expected is null)
             {
-                var reader = new SessionAccess.State(metadata, current, null);
+                var reader = new SessionAccessState(metadata, current, null);
                 return new SessionAccess(this, _store, reader);
             }
 
@@ -108,7 +108,7 @@ namespace Parley.Core
             var owner = _locks.TryAcquire(path) ?? throw new IOException("Could not lock a new session generation.");
             try
             {
-                var state = new SessionAccess.State(metadata, lease, owner);
+                var state = new SessionAccessState(metadata, lease, owner);
                 var access = new SessionAccess(this, _store, state);
                 _files.Publish(lease, current);
                 return access;

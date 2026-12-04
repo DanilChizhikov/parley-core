@@ -14,7 +14,13 @@ namespace Parley.Core
         private volatile Task? _disposal;
         private volatile bool _ownershipLost;
 
-        internal SessionAccess(ProjectSessionStore project, ISessionStore store, State state)
+        public SessionMetadata Metadata { get; }
+
+        public SessionLeaseInfo? ActiveLease { get; }
+
+        public bool IsWritable => _owner is not null && _disposal is null && !_ownershipLost;
+
+        internal SessionAccess(ProjectSessionStore project, ISessionStore store, SessionAccessState state)
         {
             _project = project;
             _store = store;
@@ -23,15 +29,9 @@ namespace Parley.Core
             ActiveLease = state.ActiveLease;
         }
 
-        public SessionMetadata Metadata { get; }
-
-        public SessionLeaseInfo? ActiveLease { get; }
-
-        public bool IsWritable => _owner is not null && _disposal is null && !_ownershipLost;
-
         public SessionBinding CreateBinding()
         {
-            var bound = new BoundSessionStore(this);
+            var bound = new BoundSessionStore(_project, this);
             return new SessionBinding(bound, Metadata);
         }
 
@@ -65,48 +65,5 @@ namespace Parley.Core
         }
 
         internal void Invalidate() => _ownershipLost = true;
-
-        internal sealed record State(SessionMetadata Metadata, SessionLeaseInfo? ActiveLease, IDisposable? Owner);
-
-        internal sealed class BoundSessionStore : ISessionStore
-        {
-            public BoundSessionStore(SessionAccess access)
-            {
-                Access = access;
-            }
-
-            public SessionAccess Access { get; }
-
-            public ValueTask<SessionMetadata> CreateAsync(SessionCreateRequest request, CancellationToken cancellationToken) =>
-                throw new NotSupportedException("The binding is scoped to an existing session.");
-
-            public ValueTask<SessionMetadata> OpenAsync(Guid sessionId, CancellationToken cancellationToken)
-            {
-                EnsureSession(sessionId);
-                cancellationToken.ThrowIfCancellationRequested();
-                return new ValueTask<SessionMetadata>(Access.Metadata);
-            }
-
-            public ValueTask AppendAsync(Guid sessionId, SessionRecord record, CancellationToken cancellationToken)
-            {
-                EnsureSession(sessionId);
-                return Access._project.AppendAsync(Access, record, cancellationToken);
-            }
-
-            public IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(
-                Guid sessionId, long position = 0, CancellationToken cancellationToken = default)
-            {
-                EnsureSession(sessionId);
-                return Access.ReadHistoryAsync(position, cancellationToken);
-            }
-
-            private void EnsureSession(Guid sessionId)
-            {
-                if (sessionId != Access.Metadata.Id)
-                {
-                    throw new ArgumentException("The binding is scoped to a different session.", nameof(sessionId));
-                }
-            }
-        }
     }
 }

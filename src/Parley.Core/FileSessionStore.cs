@@ -13,13 +13,13 @@ namespace Parley.Core
         private const string HistoryFile = "messages.jsonl";
         private readonly string _directory;
 
+        internal string ProjectRoot { get; }
+
         public FileSessionStore(string projectRoot)
         {
             ProjectRoot = Path.GetFullPath(projectRoot);
             _directory = Path.Combine(ProjectRoot, ".parley", "sessions");
         }
-
-        internal string ProjectRoot { get; }
 
         public async ValueTask<SessionMetadata> CreateAsync(SessionCreateRequest request, CancellationToken cancellationToken)
         {

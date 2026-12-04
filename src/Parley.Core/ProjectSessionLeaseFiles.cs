@@ -8,16 +8,16 @@ namespace Parley.Core
     {
         private readonly string _activePath;
 
+        public string DirectoryPath { get; }
+
+        public string GatePath { get; }
+
         public ProjectSessionLeaseFiles(string projectRoot)
         {
             DirectoryPath = Path.Combine(projectRoot, ".parley");
             GatePath = Path.Combine(DirectoryPath, "session.lock");
             _activePath = Path.Combine(DirectoryPath, "active-session");
         }
-
-        public string DirectoryPath { get; }
-
-        public string GatePath { get; }
 
         public SessionLeaseInfo? Read()
         {
