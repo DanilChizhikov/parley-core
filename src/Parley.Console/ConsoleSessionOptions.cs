@@ -8,6 +8,8 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
     public string? Backend { get; init; }
     public PermissionMode Mode { get; init; }
     public bool Interactive { get; init; }
+    public bool EnableMcp { get; init; }
+    public string? GlobalMcpConfiguration { get; init; }
     public TurnExecutionOptions Execution { get; init; } = new()
     {
         Deadline = TimeSpan.FromMinutes(5),
@@ -29,14 +31,14 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
         for (var i = 0; i < separator; i++)
         {
             var argument = arguments[i];
-            if (argument is "--interactive")
+            if (argument is "--interactive" or "--mcp")
             {
                 if (!options.TryAdd(argument, string.Empty))
                 {
                     throw Invalid();
                 }
             }
-            else if (argument is "--backend" or "--mode" or "--timeout-seconds" or "--tool-timeout-seconds")
+            else if (argument is "--backend" or "--mode" or "--timeout-seconds" or "--tool-timeout-seconds" or "--mcp-config")
             {
                 if (++i == separator || !options.TryAdd(argument, arguments[i]))
                 {
@@ -75,6 +77,8 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
         {
             Backend = options.GetValueOrDefault("--backend"),
             Interactive = options.ContainsKey("--interactive"),
+            EnableMcp = options.ContainsKey("--mcp"),
+            GlobalMcpConfiguration = options.GetValueOrDefault("--mcp-config"),
             Mode = mode,
             Execution = execution
         };

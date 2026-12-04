@@ -1,6 +1,7 @@
 using Parley.Core;
 using Parley.Core.Claude;
 using Parley.Core.Codex;
+using Parley.Core.Mcp;
 
 namespace Parley.ConsoleHost;
 
@@ -8,9 +9,14 @@ internal static class ConsoleSessionBackends
 {
     internal static ConsoleSessionTools Tools { get; } = new();
 
-    internal static SessionCapabilitySnapshot Snapshot(string backend)
+    internal static SessionCapabilitySnapshot Snapshot(string backend, McpHub? mcp = null)
     {
         IEnumerable<string> tools = backend == "reference" ? [ConsoleSessionTools.DescribeSession] : Tools.Tools.Select(tool => tool.Name);
+        if (mcp is not null)
+        {
+            var externalTools = mcp.Tools.Select(tool => tool.Name);
+            tools = tools.Concat(externalTools);
+        }
         string[] features = backend == "codex" ? ["approvals", CodexBackend.GovernedCapability] : ["approvals"];
         return new SessionCapabilitySnapshot(tools, features);
     }

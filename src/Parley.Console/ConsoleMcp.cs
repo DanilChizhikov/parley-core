@@ -1,0 +1,55 @@
+using Parley.Core;
+using Parley.Core.Mcp;
+
+namespace Parley.ConsoleHost;
+
+internal static class ConsoleMcp
+{
+    internal static async Task<McpHub?> ActivateAsync(
+        ConsoleMcpRequest request, HttpMessageInvoker http, CancellationToken token)
+    {
+        var options = request.Options;
+        if (!options.EnableMcp)
+        {
+            if (options.GlobalMcpConfiguration is not null)
+            {
+                throw new ArgumentException("A global MCP configuration requires --mcp.");
+            }
+
+            return null;
+        }
+
+        if (options.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits) || request.Backend == "reference")
+        {
+            throw new AgentBackendException("mcp_activation_denied", "The backend or session mode does not allow MCP activation.");
+        }
+
+        var paths = new McpConfigurationPaths(request.ProjectRoot, Environment.CurrentDirectory)
+        {
+            GlobalConfiguration = options.GlobalMcpConfiguration
+        };
+        var files = new ConsoleConfigurationFiles();
+        var configuration = await McpConfiguration.LoadAsync(files, paths, token);
+        var processes = new ConsoleProcessRunner();
+        var secrets = OsSecretStore.Create(processes);
+        var transports = new McpTransportFactory(processes, http);
+        var activation = new McpActivation(request.WorkingDirectory, secrets, transports)
+        {
+            Mode = options.Mode,
+            Status = new StatusWriter()
+        };
+        return await McpHub.ActivateAsync(configuration, activation, token);
+    }
+
+    private sealed class StatusWriter : IProgress<McpServerStatus>
+    {
+        public void Report(McpServerStatus status)
+        {
+            var detail = status.Code is null ? string.Empty : $" ({status.Code})";
+            Console.Error.WriteLine($"MCP {status.Name}: {status.State}{detail}.");
+        }
+    }
+}
+
+internal sealed record ConsoleMcpRequest(
+    string ProjectRoot, string WorkingDirectory, string Backend, ConsoleSessionOptions Options);

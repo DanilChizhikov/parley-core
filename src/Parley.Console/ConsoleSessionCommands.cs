@@ -1,5 +1,6 @@
 using Newtonsoft.Json;
 using Parley.Core;
+using Parley.Core.Mcp;
 
 namespace Parley.ConsoleHost;
 
@@ -32,8 +33,8 @@ internal static class ConsoleSessionCommands
             if (args is ["run", var resumeRoot, var resumeId, _, ..] && Guid.TryParse(resumeId, out var resumed))
             {
                 var options = ConsoleSessionOptions.Parse(args[3..]);
-                var request = new RunRequest(resumed, options);
-                return await ResumeAsync(resumeRoot, request, cancellationToken);
+                var request = new RunRequest(resumeRoot, resumed, options);
+                return await ResumeAsync(request, cancellationToken);
             }
 
             if (args is ["takeover", var takeoverRoot, var takeoverId, var generation, _, ..] &&
@@ -41,8 +42,8 @@ internal static class ConsoleSessionCommands
             {
                 var options = ConsoleSessionOptions.Parse(args[4..]);
                 var lease = new SessionLeaseInfo(selected, expected);
-                var request = new RunRequest(selected, options) { Expected = lease };
-                return await ResumeAsync(takeoverRoot, request, cancellationToken);
+                var request = new RunRequest(takeoverRoot, selected, options) { Expected = lease };
+                return await ResumeAsync(request, cancellationToken);
             }
         }
         catch (ArgumentException)
@@ -74,6 +75,7 @@ internal static class ConsoleSessionCommands
         Console.Error.WriteLine("       parley session run <root> <id> [options] -- <prompt>");
         Console.Error.WriteLine("       parley session takeover <root> <id> <generation> [options] -- <prompt>");
         Console.Error.WriteLine("       parley session history <root> <id>");
+        Console.Error.WriteLine("       MCP options: --mcp [--mcp-config <global-file>]");
         return 2;
     }
 
@@ -87,17 +89,20 @@ internal static class ConsoleSessionCommands
             return Usage();
         }
 
-        var capabilities = ConsoleSessionBackends.Snapshot(backend);
+        using var http = McpTransportFactory.CreateHttpInvoker();
+        var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, request.Options);
+        await using var mcp = await ConsoleMcp.ActivateAsync(mcpRequest, http, cancellationToken);
+        var capabilities = ConsoleSessionBackends.Snapshot(backend, mcp);
         var configuration = new SessionCreateRequest(cwd, backend, capabilities);
         var metadata = await store.CreateAsync(configuration, cancellationToken);
         await Console.Out.WriteLineAsync($"Session {metadata.Id:D}");
-        var run = new RunRequest(metadata.Id, request.Options);
+        var run = new RunRequest(request.Root, metadata.Id, request.Options) { ActivatedMcp = mcp };
         return await RunTurnAsync(store, run, cancellationToken);
     }
 
-    private static async Task<int> ResumeAsync(string root, RunRequest request, CancellationToken cancellationToken)
+    private static async Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
     {
-        var store = new FileSessionStore(root);
+        var store = new FileSessionStore(request.Root);
         return await RunTurnAsync(store, request, cancellationToken);
     }
 
@@ -123,18 +128,27 @@ internal static class ConsoleSessionCommands
             throw new ArgumentException("The stored session has a different backend.");
         }
 
-        var tools = ConsoleSessionBackends.Tools;
-        var registry = new ToolRegistry(tools);
-        var policy = metadata.Backend == "reference" ? null : new SessionToolPolicy(access, registry, tools);
-        if (policy is not null)
+        if (metadata.Backend != "reference")
         {
             var expected = ConsoleSessionBackends.Snapshot(metadata.Backend);
-            if (!metadata.Capabilities.Tools.SequenceEqual(expected.Tools, StringComparer.Ordinal) ||
+            var builtInTools = metadata.Capabilities.Tools.Where(name => !name.StartsWith(McpHub.ToolNamePrefix, StringComparison.Ordinal));
+            if (!builtInTools.SequenceEqual(expected.Tools, StringComparer.Ordinal) ||
                 !metadata.Capabilities.Features.SequenceEqual(expected.Features, StringComparer.Ordinal))
             {
                 throw new AgentBackendException("session_capability_mismatch", "Stored capabilities differ from the console runtime.");
             }
         }
+
+        using var http = McpTransportFactory.CreateHttpInvoker();
+        var mcpRequest = new ConsoleMcpRequest(request.Root, metadata.WorkingDirectory, metadata.Backend, options);
+        await using var resumedMcp = request.ActivatedMcp is null
+            ? await ConsoleMcp.ActivateAsync(mcpRequest, http, cancellationToken)
+            : null;
+        var mcp = request.ActivatedMcp ?? resumedMcp;
+        var builtIn = ConsoleSessionBackends.Tools;
+        var registry = mcp is null ? new ToolRegistry(builtIn) : new ToolRegistry(builtIn, mcp);
+        IBoundedToolExecutor executor = mcp is null ? builtIn : new ConsoleMcpTools(builtIn, mcp);
+        var policy = metadata.Backend == "reference" ? null : new SessionToolPolicy(access, registry, executor);
 
         var context = await ConsoleSessionResume.CreateContextAsync(access, cancellationToken);
         using var client = OpenAiConsoleBackend.CreateClient();
@@ -179,8 +193,10 @@ internal static class ConsoleSessionCommands
 
     private sealed record CreateRequest(string Root, string WorkingDirectory, ConsoleSessionOptions Options);
 
-    private sealed record RunRequest(Guid Id, ConsoleSessionOptions Options)
+    private sealed record RunRequest(string Root, Guid Id, ConsoleSessionOptions Options)
     {
         public SessionLeaseInfo? Expected { get; init; }
+
+        public McpHub? ActivatedMcp { get; init; }
     }
 }
