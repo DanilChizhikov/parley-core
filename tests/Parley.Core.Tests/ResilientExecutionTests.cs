@@ -188,6 +188,84 @@ public sealed class ResilientExecutionTests
     }
 
     [TestMethod]
+    public async Task TakeoverDeadlineExpiresWhileOldBackendCleanupIsPending()
+    {
+        using var guard = new CancellationTokenSource(TestTimeout);
+        var root = Directory.CreateTempSubdirectory("parley-takeover-deadline-");
+        try
+        {
+            var store = new FileSessionStore(root.FullName);
+            var snapshot = new SessionCapabilitySnapshot([], []);
+            var create = new SessionCreateRequest(root.FullName, "test", snapshot);
+            var metadata = await store.CreateAsync(create, guard.Token);
+            var locks = new OperatingSystemSessionFileLocks();
+            var project = new ProjectSessionStore(store, locks);
+            await using var owner = await project.AcquireAsync(metadata.Id, guard.Token);
+            var entered = Signal();
+            var cancelled = Signal();
+            var cleanup = Signal();
+            var oldBackend = new Backend(async (_, token) =>
+            {
+                using var observed = token.Register(() => cancelled.TrySetResult());
+                entered.SetResult();
+                await cleanup.Task.WaitAsync(guard.Token);
+            });
+            var oldBinding = owner.CreateBinding();
+            var oldHost = new Host();
+            await using var oldSession = new AgentSession(oldBackend, oldHost, oldBinding);
+            var context = metadata.CreateContext();
+            var request = new TurnRequest("prompt", context);
+            var oldTurn = oldSession.RunTurnAsync(request, guard.Token);
+            await entered.Task.WaitAsync(guard.Token);
+            var lease = owner.ActiveLease!;
+            await using var replacement = await project.TakeoverAsync(lease, guard.Token);
+            await cancelled.Task.WaitAsync(guard.Token);
+
+            var newHost = new Host();
+            var backendStarted = Signal();
+            var newBackend = new Backend((_, _) =>
+            {
+                backendStarted.SetResult();
+                return Task.CompletedTask;
+            });
+            var newBinding = replacement.CreateBinding();
+            await using var newSession = new AgentSession(newBackend, newHost, newBinding);
+            var execution = new TurnExecutionOptions { Deadline = TimeSpan.FromMilliseconds(100) };
+            var timedRequest = request with { Execution = execution };
+
+            try
+            {
+                var newTurn = newSession.RunTurnAsync(timedRequest, guard.Token);
+                var result = await newTurn.WaitAsync(guard.Token);
+                Assert.AreEqual(TurnStatus.TimedOut, result.Status);
+                Assert.AreEqual("turn_deadline_exceeded", result.ErrorCode);
+                Assert.AreEqual(result, await newHost.WaitForAsync<TurnFinished>(guard.Token));
+                Assert.IsFalse(newHost.Events.Reader.TryRead(out _));
+                Assert.IsFalse(backendStarted.Task.IsCompleted);
+                Assert.IsFalse(oldTurn.IsCompleted);
+
+                await foreach (var entry in store.ReadHistoryAsync(metadata.Id, cancellationToken: guard.Token))
+                {
+                    Assert.AreNotEqual(result.TurnId, entry.Record.TurnId);
+                }
+            }
+            finally
+            {
+                cleanup.TrySetResult();
+            }
+
+            await Assert.ThrowsExactlyAsync<SessionOwnershipException>(() => oldTurn);
+            var next = await newSession.RunTurnAsync(request, guard.Token);
+            Assert.AreEqual(TurnStatus.Completed, next.Status);
+            Assert.IsTrue(backendStarted.Task.IsCompleted);
+        }
+        finally
+        {
+            root.Delete(true);
+        }
+    }
+
+    [TestMethod]
     [DataRow(ToolEffect.Read, 2)]
     [DataRow(ToolEffect.Edit, 1)]
     [DataRow(ToolEffect.Process, 1)]

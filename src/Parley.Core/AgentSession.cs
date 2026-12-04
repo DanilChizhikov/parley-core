@@ -6,6 +6,7 @@ namespace Parley.Core
 {
     public sealed class AgentSession : IAsyncDisposable
     {
+        private const string DeadlineExceeded = "turn_deadline_exceeded";
         private readonly IAgentBackend _backend;
         private readonly ISessionHost _host;
         private readonly SessionBinding? _binding;
@@ -30,17 +31,19 @@ namespace Parley.Core
         {
             request.Execution.Validate();
             ThrowIfDisposing();
+            using var deadline = new CancellationTokenSource();
             if (!_turnGate.Wait(0))
             {
                 throw new InvalidOperationException("A turn is already running.");
             }
 
+            var turnId = Guid.NewGuid();
+            var admitted = false;
             try
             {
                 ThrowIfDisposing();
                 using var control = new TurnCancellation();
                 Volatile.Write(ref _activeTurn, control);
-                using var deadline = new CancellationTokenSource();
                 var tokens = new[] { cancellationToken, _shutdown.Token, deadline.Token, control.Stop };
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(tokens);
                 var access = (_binding?.Store as BoundSessionStore)?.Access;
@@ -49,6 +52,7 @@ namespace Parley.Core
                     throw new SessionOwnershipException();
                 }
 
+                deadline.CancelAfter(request.Execution.Deadline);
                 if (access is not null)
                 {
                     await access.EnsureWritableAsync(lifetime.Token).ConfigureAwait(false);
@@ -61,7 +65,9 @@ namespace Parley.Core
                     await access.EnsureWritableAsync(lifetime.Token).ConfigureAwait(false);
                 }
 
-                var turnId = Guid.NewGuid();
+                deadline.Token.ThrowIfCancellationRequested();
+
+                admitted = true;
                 var journal = _binding is null ? null : new SessionJournal(_binding, _host, lifetime);
                 var publication = new TurnPublication(_host, journal);
                 var signals = (Lifetime: lifetime.Token, Force: control.Force, request.Execution.ToolDeadline);
@@ -82,7 +88,6 @@ namespace Parley.Core
                 }
 
                 var metadata = access?.Metadata ?? _binding?.Metadata;
-                deadline.CancelAfter(request.Execution.Deadline);
                 var heartbeat = new TurnHeartbeat(sink, request.Execution);
                 TurnFinished result;
                 await using (heartbeat.ConfigureAwait(false))
@@ -93,6 +98,12 @@ namespace Parley.Core
                 }
 
                 await sink.FinishAsync(result).ConfigureAwait(false);
+                return result;
+            }
+            catch (OperationCanceledException) when (!admitted && deadline.IsCancellationRequested)
+            {
+                var result = new TurnFinished(turnId, TurnStatus.TimedOut, DeadlineExceeded);
+                await _host.PublishAsync(result).ConfigureAwait(false);
                 return result;
             }
             finally
@@ -131,7 +142,7 @@ namespace Parley.Core
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return cancellation.Deadline.IsCancellationRequested
-                    ? new TurnFinished(sink.TurnId, TurnStatus.TimedOut, "turn_deadline_exceeded")
+                    ? new TurnFinished(sink.TurnId, TurnStatus.TimedOut, DeadlineExceeded)
                     : new TurnFinished(sink.TurnId, TurnStatus.Cancelled);
             }
             catch (AgentBackendException exception)
