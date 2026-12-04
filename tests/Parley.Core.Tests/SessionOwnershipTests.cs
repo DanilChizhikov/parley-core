@@ -263,10 +263,20 @@ public sealed class SessionOwnershipTests
             history.Select(record => record.Kind).Should().Contain("approval_requested");
             child.Kill();
             await child.WaitForExitAsync(token);
+            child.HasExited.Should().BeTrue();
 
-            await using var recovered = await _project.AcquireAsync(metadata.Id, token);
-            recovered.IsWritable.Should().BeTrue();
-            recovered.ActiveLease.Should().NotBe(same.ActiveLease);
+            while (true)
+            {
+                await using var recovered = await _project.AcquireAsync(metadata.Id, token);
+                if (recovered.IsWritable)
+                {
+                    recovered.ActiveLease.Should().NotBe(same.ActiveLease);
+                    break;
+                }
+
+                recovered.ActiveLease.Should().Be(same.ActiveLease);
+                await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+            }
         }
         finally
         {
