@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -23,6 +26,61 @@ namespace Parley.Core.OpenAi
             var message = Message(role, text);
             var group = new List<JObject> { message };
             Groups.Add(group);
+        }
+
+        internal async Task RestoreAsync(SessionAccess access, CancellationToken token)
+        {
+            var restored = new List<List<JObject>>();
+            var text = new StringBuilder();
+            Guid? turn = null;
+            string? prompt = null;
+            await foreach (var entry in access.ReadHistoryAsync(cancellationToken: token).ConfigureAwait(false))
+            {
+                var record = entry.Record;
+                if (record.Kind == "turn_started")
+                {
+                    turn = record.TurnId;
+                    prompt = record.Prompt;
+                    text.Clear();
+                }
+                else if (record.TurnId == turn && record.Kind == "text")
+                {
+                    text.Append(record.Text);
+                }
+                else if (record.TurnId == turn && record.Kind == "turn_finished" &&
+                    record.Status == nameof(TurnStatus.Completed) && prompt is not null)
+                {
+                    var response = text.ToString();
+                    if (prompt.Trim() == "/compact")
+                    {
+                        if (response.Length != 0)
+                        {
+                            restored.Clear();
+                            var summary = SummaryGroups(response);
+                            restored.AddRange(summary);
+                        }
+                    }
+                    else
+                    {
+                        var user = Message("user", prompt);
+                        var assistant = Message("assistant", response);
+                        var group = new List<JObject> { user, assistant };
+                        restored.Add(group);
+                    }
+
+                    turn = null;
+                }
+            }
+
+            Groups.AddRange(restored);
+        }
+
+        internal static List<JObject>[] SummaryGroups(string summary)
+        {
+            var text = "Summary of our earlier conversation:\n\n" + summary;
+            var user = Message("user", text);
+            var assistant = Message("assistant", "Understood. I will continue from this summary.");
+            return new[] { new List<JObject> { user }, new List<JObject> { assistant } };
         }
 
         public void Calibrate(int promptChars, long promptTokens)

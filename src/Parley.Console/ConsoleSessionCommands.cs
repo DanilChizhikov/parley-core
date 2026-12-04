@@ -11,8 +11,8 @@ internal static class ConsoleSessionCommands
         {
             if (args is ["create", var root, var cwd, _, ..])
             {
-                var prompt = string.Join(' ', args[3..]);
-                var request = new CreateRequest(root, cwd, prompt);
+                var options = ConsoleSessionOptions.Parse(args[3..]);
+                var request = new CreateRequest(root, cwd, options);
                 return await CreateAsync(request, cancellationToken);
             }
 
@@ -31,15 +31,28 @@ internal static class ConsoleSessionCommands
 
             if (args is ["run", var resumeRoot, var resumeId, _, ..] && Guid.TryParse(resumeId, out var resumed))
             {
-                return await ResumeAsync(resumeRoot, new RunRequest(resumed, args[3..]), cancellationToken);
+                var options = ConsoleSessionOptions.Parse(args[3..]);
+                var request = new RunRequest(resumed, options);
+                return await ResumeAsync(resumeRoot, request, cancellationToken);
             }
 
             if (args is ["takeover", var takeoverRoot, var takeoverId, var generation, _, ..] &&
                 Guid.TryParse(takeoverId, out var selected) && Guid.TryParse(generation, out var expected))
             {
-                var request = new RunRequest(selected, args[4..]) { Expected = new SessionLeaseInfo(selected, expected) };
+                var options = ConsoleSessionOptions.Parse(args[4..]);
+                var lease = new SessionLeaseInfo(selected, expected);
+                var request = new RunRequest(selected, options) { Expected = lease };
                 return await ResumeAsync(takeoverRoot, request, cancellationToken);
             }
+        }
+        catch (ArgumentException)
+        {
+            return Usage();
+        }
+        catch (AgentBackendException error)
+        {
+            Console.Error.WriteLine($"Session backend setup failed ({error.Code}).");
+            return 1;
         }
         catch (Exception error) when (error is SessionOwnershipException or SessionPersistenceException { InnerException: SessionOwnershipException })
         {
@@ -52,7 +65,15 @@ internal static class ConsoleSessionCommands
             return 1;
         }
 
-        Console.Error.WriteLine("Usage: parley session create <root> <cwd> <prompt> | session history <root> <id> | session run <root> <id> [--interactive] <prompt> | session takeover <root> <id> <generation> [--interactive] <prompt>");
+        return Usage();
+    }
+
+    private static int Usage()
+    {
+        Console.Error.WriteLine("Usage: parley session create <root> <cwd> [--backend reference|claude|codex|openai] [options] -- <prompt>");
+        Console.Error.WriteLine("       parley session run <root> <id> [options] -- <prompt>");
+        Console.Error.WriteLine("       parley session takeover <root> <id> <generation> [options] -- <prompt>");
+        Console.Error.WriteLine("       parley session history <root> <id>");
         return 2;
     }
 
@@ -60,31 +81,28 @@ internal static class ConsoleSessionCommands
     {
         var store = new FileSessionStore(request.Root);
         var cwd = Path.GetFullPath(request.WorkingDirectory);
-        var capabilities = new SessionCapabilitySnapshot(["describe_session"], ["approvals"]);
-        var configuration = new SessionCreateRequest(cwd, "reference", capabilities);
+        var backend = request.Options.Backend ?? "reference";
+        if (backend is not ("reference" or "claude" or "openai" or "codex") || !Directory.Exists(cwd))
+        {
+            return Usage();
+        }
+
+        var capabilities = ConsoleSessionBackends.Snapshot(backend);
+        var configuration = new SessionCreateRequest(cwd, backend, capabilities);
         var metadata = await store.CreateAsync(configuration, cancellationToken);
         await Console.Out.WriteLineAsync($"Session {metadata.Id:D}");
-        var run = new RunRequest(metadata.Id, [request.Prompt]);
+        var run = new RunRequest(metadata.Id, request.Options);
         return await RunTurnAsync(store, run, cancellationToken);
     }
 
     private static async Task<int> ResumeAsync(string root, RunRequest request, CancellationToken cancellationToken)
     {
         var store = new FileSessionStore(root);
-        var metadata = await store.OpenAsync(request.Id, cancellationToken);
-        if (metadata.Backend != "reference")
-        {
-            Console.Error.WriteLine("This command only runs reference sessions.");
-            return 2;
-        }
-
         return await RunTurnAsync(store, request, cancellationToken);
     }
 
     private static async Task<int> RunTurnAsync(FileSessionStore store, RunRequest request, CancellationToken cancellationToken)
     {
-        var interactive = request.Arguments is ["--interactive", _, ..];
-        var promptArguments = interactive ? request.Arguments[1..] : request.Arguments;
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
         await using var access = request.Expected is null
@@ -98,15 +116,59 @@ internal static class ConsoleSessionCommands
             return 1;
         }
 
-        var backend = new ReferenceBackend();
-        using var input = interactive ? new StreamReader(Console.OpenStandardInput(), Console.InputEncoding) : null;
+        var options = request.Options;
+        var metadata = access.Metadata;
+        if (options.Backend is not null && options.Backend != metadata.Backend)
+        {
+            throw new ArgumentException("The stored session has a different backend.");
+        }
+
+        var tools = ConsoleSessionBackends.Tools;
+        var registry = new ToolRegistry(tools);
+        var policy = metadata.Backend == "reference" ? null : new SessionToolPolicy(access, registry, tools);
+        if (policy is not null)
+        {
+            var expected = ConsoleSessionBackends.Snapshot(metadata.Backend);
+            if (!metadata.Capabilities.Tools.SequenceEqual(expected.Tools, StringComparer.Ordinal) ||
+                !metadata.Capabilities.Features.SequenceEqual(expected.Features, StringComparer.Ordinal))
+            {
+                throw new AgentBackendException("session_capability_mismatch", "Stored capabilities differ from the console runtime.");
+            }
+        }
+
+        var context = await ConsoleSessionResume.CreateContextAsync(access, cancellationToken);
+        using var client = OpenAiConsoleBackend.CreateClient();
+        var backend = ConsoleSessionBackends.Create(metadata, options.BackendArguments, client);
+        using var input = options.Interactive ? new StreamReader(Console.OpenStandardInput(), Console.InputEncoding) : null;
         var host = new ReferenceHost(Console.Out, false, input);
         var binding = access.CreateBinding();
         await using var session = new AgentSession(backend, host, binding);
-        var context = access.Metadata.CreateContext();
-        var prompt = string.Join(' ', promptArguments);
-        var turnRequest = new TurnRequest(prompt, context);
-        var result = await session.RunTurnAsync(turnRequest, cancellationToken);
+        var turnRequest = new TurnRequest(options.Prompt, context, options.Mode)
+        {
+            Execution = options.Execution,
+            ToolPolicy = policy
+        };
+
+        var interruptCount = 0;
+        ConsoleCancelEventHandler force = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            if (Interlocked.Increment(ref interruptCount) > 1)
+            {
+                session.ForceStopTurn();
+            }
+        };
+        Console.CancelKeyPress += force;
+        TurnFinished result;
+        try
+        {
+            result = await session.RunTurnAsync(turnRequest, cancellationToken);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= force;
+        }
+
         return result.Status switch
         {
             TurnStatus.Completed => 0,
@@ -115,9 +177,9 @@ internal static class ConsoleSessionCommands
         };
     }
 
-    private sealed record CreateRequest(string Root, string WorkingDirectory, string Prompt);
+    private sealed record CreateRequest(string Root, string WorkingDirectory, ConsoleSessionOptions Options);
 
-    private sealed record RunRequest(Guid Id, string[] Arguments)
+    private sealed record RunRequest(Guid Id, ConsoleSessionOptions Options)
     {
         public SessionLeaseInfo? Expected { get; init; }
     }

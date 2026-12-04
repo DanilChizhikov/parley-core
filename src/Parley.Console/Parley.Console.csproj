@@ -8,5 +8,6 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Parley.Core.Tests" />
     <ProjectReference Include="../Parley.Core/Parley.Core.csproj" />
+    <None Update="Codex/GovernedRuntime/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -12,10 +12,13 @@ namespace Parley.Core
 
         public string GatePath { get; }
 
+        public string TurnLockPath { get; }
+
         public ProjectSessionLeaseFiles(string projectRoot)
         {
             DirectoryPath = Path.Combine(projectRoot, ".parley");
             GatePath = Path.Combine(DirectoryPath, "session.lock");
+            TurnLockPath = Path.Combine(DirectoryPath, "turn.lock");
             _activePath = Path.Combine(DirectoryPath, "active-session");
         }
 

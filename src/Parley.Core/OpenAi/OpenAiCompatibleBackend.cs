@@ -22,6 +22,7 @@ namespace Parley.Core.OpenAi
         private readonly object _gate = new();
         private Guid? _sessionId;
         private bool _running;
+        private bool _loadedHistory;
         private bool _disposed;
 
         public OpenAiCompatibleBackend(
@@ -63,6 +64,12 @@ namespace Parley.Core.OpenAi
             BeginTurn(request.Session.Id);
             try
             {
+                if (!_loadedHistory && request.ToolPolicy is { } persisted)
+                {
+                    await _history.RestoreAsync(persisted.Access, cancellationToken).ConfigureAwait(false);
+                    _loadedHistory = true;
+                }
+
                 var secret = await ResolveSecretAsync(cancellationToken).ConfigureAwait(false);
                 if (request.Prompt.Trim() == "/compact")
                 {
@@ -230,9 +237,8 @@ namespace Parley.Core.OpenAi
             }
 
             history.Clear();
-            var text = "Summary of our earlier conversation:\n\n" + summary.Text;
-            _history.Add("user", text);
-            _history.Add("assistant", "Understood. I will continue from this summary.");
+            var groups = OpenAiHistory.SummaryGroups(summary.Text);
+            _history.Groups.AddRange(groups);
             var compacted = new BackendNotice("openai_compacted", "Conversation compacted.");
             await sink.PublishAsync(compacted, cancellationToken).ConfigureAwait(false);
         }
@@ -260,25 +266,8 @@ namespace Parley.Core.OpenAi
                 body["tools"] = request.Tools;
             }
 
-            var round = new OpenAiRound(request.TextTools);
-            var stream = _client.StreamAsync(body, request.Secret, cancellationToken);
-            try
-            {
-                await foreach (var chunk in stream.ConfigureAwait(false))
-                {
-                    round.Feed(chunk);
-                    await PublishAsync(round, sink, cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or HttpRequestException or OperationCanceledException)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                throw new AgentBackendException("openai_transport", "The API connection failed.");
-            }
-            catch (Exception exception) when (exception is JsonException or FormatException or InvalidCastException or OverflowException)
-            {
-                throw new AgentBackendException("openai_invalid_stream", "The API returned an invalid completion stream.");
-            }
+            var query = (Body: body, request.TextTools, request.Secret);
+            var round = await StreamRoundAsync(query, sink, cancellationToken).ConfigureAwait(false);
 
             if (!round.HasChoice)
             {
@@ -298,6 +287,47 @@ namespace Parley.Core.OpenAi
 
             return round;
         }
+
+        private async Task<OpenAiRound> StreamRoundAsync(
+            (JObject Body, bool TextTools, string? Secret) query,
+            IAgentSink sink, CancellationToken cancellationToken)
+        {
+            var maximumAttempts = sink is TurnSink ? TransientRetry.MaximumAttempts : 1;
+            for (var attempt = 0; ; attempt++)
+            {
+                var round = new OpenAiRound(query.TextTools);
+                var stream = _client.StreamAsync(query.Body, query.Secret, cancellationToken);
+                var emitted = false;
+                try
+                {
+                    await foreach (var chunk in stream.ConfigureAwait(false))
+                    {
+                        round.Feed(chunk);
+                        emitted |= round.Events.Count != 0;
+                        await PublishAsync(round, sink, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    return round;
+                }
+                catch (Exception error) when (!emitted && !cancellationToken.IsCancellationRequested &&
+                    attempt + 1 < maximumAttempts && IsTransient(error))
+                {
+                    await TransientRetry.BackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new AgentBackendException("openai_transport", "The API connection failed.");
+                }
+                catch (Exception error) when (error is JsonException or FormatException or InvalidCastException or OverflowException)
+                {
+                    throw new AgentBackendException("openai_invalid_stream", "The API returned an invalid completion stream.");
+                }
+            }
+        }
+
+        private static bool IsTransient(Exception error) =>
+            error is IOException or HttpRequestException or AgentBackendException { IsTransient: true };
 
         private static async ValueTask PublishAsync(OpenAiRound round, IAgentSink sink, CancellationToken cancellationToken)
         {

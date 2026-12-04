@@ -38,6 +38,9 @@ namespace Parley.Core
             return OpenAsync(expected.SessionId, expected, cancellationToken);
         }
 
+        internal ValueTask<IDisposable> LockTurnAsync(CancellationToken cancellationToken) =>
+            LockAsync(_files.TurnLockPath, cancellationToken);
+
         internal async ValueTask EnsureWritableAsync(SessionAccess access, CancellationToken cancellationToken)
         {
             access.ThrowIfReadOnly();
@@ -145,12 +148,15 @@ namespace Parley.Core
             }
         }
 
-        private async ValueTask<IDisposable> LockGateAsync(CancellationToken cancellationToken)
+        private ValueTask<IDisposable> LockGateAsync(CancellationToken cancellationToken) =>
+            LockAsync(_files.GatePath, cancellationToken);
+
+        private async ValueTask<IDisposable> LockAsync(string path, CancellationToken cancellationToken)
         {
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var gate = _locks.TryAcquire(_files.GatePath);
+                var gate = _locks.TryAcquire(path);
                 if (gate is not null)
                 {
                     return gate;

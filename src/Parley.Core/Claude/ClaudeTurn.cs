@@ -16,6 +16,7 @@ namespace Parley.Core.Claude
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
         private Task _mapped = Task.CompletedTask;
+        private bool _rateLimited;
 
         internal ClaudeTurn(ClaudeTransport transport, IAgentSink sink, ToolPolicy policy)
         {
@@ -48,9 +49,24 @@ namespace Parley.Core.Claude
                             break;
                         case "result":
                             _mapped = MapAfterAsync(_mapped, message, token);
+                            if (_rateLimited && (bool?)message["is_error"] == true)
+                            {
+                                throw new AgentBackendException("claude_rate_limited", "Claude reached its rate limit.");
+                            }
+
                             return message;
                         case "control_response":
+                            break;
                         case "keep_alive":
+                            if (_sink is ITurnControlSignals signals)
+                            {
+                                await signals.ReportHeartbeatAsync(token).ConfigureAwait(false);
+                            }
+
+                            break;
+                        case "rate_limit_event":
+                            _rateLimited = (string?)message["rate_limit_info"]?["status"] == "rejected";
+                            _mapped = MapAfterAsync(_mapped, message, token);
                             break;
                         default:
                             _mapped = MapAfterAsync(_mapped, message, token);

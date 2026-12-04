@@ -56,6 +56,9 @@ namespace Parley.Core
             }
         }
 
+        internal ValueTask<IDisposable> LockTurnAsync(CancellationToken cancellationToken) =>
+            _project.LockTurnAsync(cancellationToken);
+
         internal void ThrowIfReadOnly()
         {
             if (!IsWritable)

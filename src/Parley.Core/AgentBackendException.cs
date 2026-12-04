@@ -6,6 +6,8 @@ namespace Parley.Core
     {
         public string Code { get; }
 
+        internal bool IsTransient { get; init; }
+
         public AgentBackendException(string code, string message) : base(message)
         {
             Code = code;

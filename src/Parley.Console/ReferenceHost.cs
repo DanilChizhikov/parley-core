@@ -18,8 +18,12 @@ internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader?
             case BackendEventReceived { Event: ToolCompleted result }:
                 await output.WriteLineAsync(result.Result);
                 break;
+            case TurnLivenessChanged changed:
+                await output.WriteLineAsync($"Turn {changed.State}.");
+                break;
             case TurnFinished finished:
-                await output.WriteLineAsync($"Turn {finished.Status}.");
+                var code = finished.ErrorCode is null ? string.Empty : $" ({finished.ErrorCode})";
+                await output.WriteLineAsync($"Turn {finished.Status}{code}.");
                 break;
         }
     }
@@ -32,6 +36,14 @@ internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader?
         if (input is null)
         {
             return new ApprovalDecision(approve);
+        }
+
+        if (request.Call.Name == ConsoleSessionTools.AskUser)
+        {
+            await output.WriteLineAsync(request.Call.ArgumentsJson);
+            var response = await input.ReadLineAsync(cancellationToken);
+            var supplied = !string.IsNullOrWhiteSpace(response);
+            return new ApprovalDecision(supplied, Message: supplied ? response : null);
         }
 
         var answer = await input.ReadLineAsync(cancellationToken);

@@ -36,10 +36,14 @@ namespace Parley.Core.Codex
                 throw new AgentBackendException("codex_permission_mode_unsupported", "Codex cannot use this permission mode.");
             }
 
+            var runner = policy is null ? null : RequireGovernedRunner(sink);
+            await using var runtime = policy is not null && runner is ILeasedGovernedCodexRunner leased
+                ? await AcquireRuntimeAsync(leased, request, cancellationToken).ConfigureAwait(false)
+                : null;
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             startup.CancelAfter(StartupTimeout);
             var startupScope = new StartupScope(startup.Token, cancellationToken);
-            var governance = policy is null ? null : await GovernAsync(request, (sink, startupScope)).ConfigureAwait(false);
+            var governance = runner is null ? null : await GovernAsync(request, runner, startupScope).ConfigureAwait(false);
             var process = (request.Session.WorkingDirectory, governance?.Home);
             var rpc = await OpenAsync(process, startupScope).ConfigureAwait(false);
             await using (rpc.ConfigureAwait(false))
@@ -105,7 +109,21 @@ namespace Parley.Core.Codex
             }
         }
 
-        private async Task<CodexGovernance> GovernAsync(TurnRequest request, (IAgentSink Sink, StartupScope Startup) scope)
+        private static async ValueTask<IAsyncDisposable> AcquireRuntimeAsync(
+            ILeasedGovernedCodexRunner runner, TurnRequest request, CancellationToken token)
+        {
+            var policy = request.ToolPolicy!;
+            await policy.ValidateTurnAsync(request, token).ConfigureAwait(false);
+            var metadata = policy.Access.Metadata;
+            if (!CodexGovernance.IsMarked(metadata))
+            {
+                throw new AgentBackendException("codex_governed_marker_required", "Create a session with the governed Codex capability.");
+            }
+
+            return await runner.AcquireRuntimeAsync(metadata, token).ConfigureAwait(false);
+        }
+
+        private IGovernedCodexRunner RequireGovernedRunner(IAgentSink sink)
         {
             var runner = _process.GovernedRunner;
             if (runner is null)
@@ -113,14 +131,20 @@ namespace Parley.Core.Codex
                 throw new AgentBackendException("codex_governed_runtime_unavailable", "Codex requires a governed process runner.");
             }
 
-            if (scope.Sink is not TurnSink { IsPersistent: true })
+            if (sink is not TurnSink { IsPersistent: true })
             {
                 throw new AgentBackendException("codex_governed_session_unavailable", "Codex requires a leased session journal.");
             }
 
+            return runner;
+        }
+
+        private async Task<CodexGovernance> GovernAsync(
+            TurnRequest request, IGovernedCodexRunner runner, StartupScope scope)
+        {
             try
             {
-                var token = scope.Startup.Token;
+                var token = scope.Token;
                 await request.ToolPolicy!.ValidateTurnAsync(request, token).ConfigureAwait(false);
                 var governance = await CodexGovernance.OpenAsync(request, runner, token).ConfigureAwait(false);
                 if (_options.ApiKey is { } apiKey)
@@ -135,7 +159,7 @@ namespace Parley.Core.Codex
 
                 return governance;
             }
-            catch (OperationCanceledException) when (scope.Startup.TimedOut)
+            catch (OperationCanceledException) when (scope.TimedOut)
             {
                 throw StartupTimedOut();
             }
@@ -187,9 +211,12 @@ namespace Parley.Core.Codex
             var governed = turn.Governance is not null;
             var threadId = governed ? turn.Governance!.ThreadId : ResumeThread(request.Session);
             var mode = request.Mode;
+            var directory = governed && _process.GovernedRunner is ILeasedGovernedCodexRunner
+                ? ToolPathBoundary.CanonicalDirectory(request.Session.WorkingDirectory)
+                : request.Session.WorkingDirectory;
             var parameters = new JObject
             {
-                ["cwd"] = request.Session.WorkingDirectory,
+                ["cwd"] = directory,
                 ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
                 ["sandbox"] = !governed && mode == PermissionMode.AcceptEdits ? "workspace-write" : "read-only"

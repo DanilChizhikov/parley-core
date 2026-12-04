@@ -73,7 +73,8 @@ namespace Parley.Core.Claude
                 {
                     if (dispatched && _transport is { } transport)
                     {
-                        await transport.InterruptAsync().ConfigureAwait(false);
+                        var forceStop = (sink as ITurnControlSignals)?.ForceStop ?? CancellationToken.None;
+                        await transport.InterruptAsync(forceStop).ConfigureAwait(false);
                     }
                 }
                 finally
@@ -212,6 +213,11 @@ namespace Parley.Core.Claude
 
         private static void ThrowIfFailed(JObject result)
         {
+            if (result["error"] is JValue { Value: "rate_limit" } || (string?)result["subtype"] == "error_rate_limit")
+            {
+                throw new AgentBackendException("claude_rate_limited", "Claude reached its rate limit.");
+            }
+
             if ((bool?)result["is_error"] == true || ((string?)result["subtype"])?.StartsWith("error", StringComparison.Ordinal) == true)
             {
                 throw new AgentBackendException("claude_turn_failed", "Claude reported an unsuccessful result.");

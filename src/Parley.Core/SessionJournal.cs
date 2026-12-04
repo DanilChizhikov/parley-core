@@ -38,7 +38,7 @@ namespace Parley.Core
         public async ValueTask PublishAsync(SessionEvent message, ApprovalDecision? decision = null)
         {
             ThrowIfFailed();
-            if (message is TurnFinished { Status: TurnStatus.Failed } failed)
+            if (message is TurnFinished { Status: TurnStatus.Failed or TurnStatus.RateLimited or TurnStatus.TimedOut } failed)
             {
                 var error = new SessionRecord("error", failed.TurnId) { Code = failed.ErrorCode ?? "backend_failure" };
                 await AppendAsync(error).ConfigureAwait(false);
