@@ -19,6 +19,87 @@ public sealed class PersistedConsoleSmokeTests
         """;
 
     [TestMethod]
+    public async Task ExplicitSkillReachesTheBackendAndResumeKeepsTheCreationSnapshot()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())
+        {
+            Assert.Inconclusive("Safe console skill access requires macOS or Linux.");
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        using var server = StartListener();
+        var serve = ServeOpenAiAsync(server, token);
+        var directory = Directory.CreateTempSubdirectory("parley-skill-cli-");
+        try
+        {
+            var root = directory.FullName;
+            var cwd = Path.Combine(root, "worktree");
+            var global = Path.Combine(root, "global");
+            var projectSkill = Path.Combine(root, ".parley", "skills", "project");
+            var globalSkill = Path.Combine(global, "default");
+            Directory.CreateDirectory(projectSkill);
+            Directory.CreateDirectory(globalSkill);
+            Directory.CreateDirectory(cwd);
+            var projectFile = Path.Combine(projectSkill, "SKILL.md");
+            var globalFile = Path.Combine(globalSkill, "SKILL.md");
+            const string header = "---\nname: inspect\ndescription: Inspect input\n---\n";
+            const string projectText = header + "project instructions $ARGUMENTS";
+            const string globalText = header + "global instructions";
+            await File.WriteAllTextAsync(projectFile, projectText, token);
+            await File.WriteAllTextAsync(globalFile, globalText, token);
+
+            var endpoint = server.Prefixes.Single() + "v1";
+            var create = new[] { "session", "create", root, cwd, "--backend", "openai", "--endpoint", endpoint,
+                "--model", "test", "--skills-root", global, "--skill", "inspect", "--skill-args", "RAW:$ARGUMENTS",
+                "--", "initial question" };
+            var created = await RunConsoleAsync(create, null, token);
+            Assert.AreEqual(0, created.ExitCode, created.Output + created.Error);
+            var id = SessionId(created.Output);
+            var run = new[] { "session", "run", root, id, "--endpoint", endpoint, "--model", "test", "--skill", "inspect",
+                "--skill-args", "second", "--", "follow-up" };
+            var resumed = await RunConsoleAsync(run, null, token);
+            Assert.AreEqual(0, resumed.ExitCode, resumed.Output + resumed.Error);
+            var requests = await serve.WaitAsync(token);
+            StringAssert.Contains(requests[0], "project instructions RAW:$ARGUMENTS");
+            StringAssert.Contains(requests[0], "initial question");
+            Assert.IsFalse(requests[0].Contains("global instructions", StringComparison.Ordinal));
+            StringAssert.Contains(requests[2], "project instructions second");
+            StringAssert.Contains(requests[2], "follow-up");
+
+            var metadataPath = Path.Combine(root, ".parley", "sessions", id, "meta.json");
+            var metadata = await File.ReadAllTextAsync(metadataPath, token);
+            StringAssert.Contains(metadata, "\"skill:inspect\"");
+            StringAssert.Contains(metadata, "\"skill-content:inspect:");
+            Assert.IsFalse(metadata.Contains("project instructions", StringComparison.Ordinal));
+            Assert.IsFalse(metadata.Contains("RAW:", StringComparison.Ordinal));
+
+            var changed = projectText + " changed";
+            await File.WriteAllTextAsync(projectFile, changed, token);
+            var changedResult = await RunConsoleAsync(run, null, token);
+            Assert.AreEqual(1, changedResult.ExitCode, changedResult.Output + changedResult.Error);
+            StringAssert.Contains(changedResult.Error, "skill_capability_mismatch");
+
+            File.Delete(projectFile);
+            var fallback = new[] { "session", "run", root, id, "--endpoint", endpoint, "--model", "test",
+                "--skills-root", global, "--skill", "inspect", "--", "fallback" };
+            var fallbackResult = await RunConsoleAsync(fallback, null, token);
+            Assert.AreEqual(1, fallbackResult.ExitCode, fallbackResult.Output + fallbackResult.Error);
+            StringAssert.Contains(fallbackResult.Error, "skill_capability_mismatch");
+            var missingResult = await RunConsoleAsync(run, null, token);
+            Assert.AreEqual(1, missingResult.ExitCode, missingResult.Output + missingResult.Error);
+            StringAssert.Contains(missingResult.Error, "skill_unavailable");
+            var afterResume = await File.ReadAllTextAsync(metadataPath, token);
+            Assert.AreEqual(metadata, afterResume);
+        }
+        finally
+        {
+            server.Close();
+            directory.Delete(true);
+        }
+    }
+
+    [TestMethod]
     public async Task OpenAiPersistsApprovalsAndReopensWithPriorConversation()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));

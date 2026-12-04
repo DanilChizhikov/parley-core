@@ -27,6 +27,7 @@ Use `parley run <backend> [options]` to start a registered adapter with tool app
 Use `parley session` to create a persistent reference session or read its history. See the [session storage guide](docs/session-storage.md) for console usage and host integration.
 
 See the [MCP server guide](docs/mcp.md) for project configuration, credential references and explicit tool access.
+See the [skill guide](docs/skills.md) for global defaults, project overrides and explicit invocation.
 
 The repository uses Git SHA-256. Source Link is disabled because the .NET 10 GitHub provider rejects 64-character revision IDs.
 

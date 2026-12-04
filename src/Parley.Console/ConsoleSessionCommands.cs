@@ -1,6 +1,7 @@
 using Newtonsoft.Json;
 using Parley.Core;
 using Parley.Core.Mcp;
+using Parley.Core.Skills;
 
 namespace Parley.ConsoleHost;
 
@@ -76,6 +77,7 @@ internal static class ConsoleSessionCommands
         Console.Error.WriteLine("       parley session takeover <root> <id> <generation> [options] -- <prompt>");
         Console.Error.WriteLine("       parley session history <root> <id>");
         Console.Error.WriteLine("       MCP options: --mcp [--mcp-config <global-file>]");
+        Console.Error.WriteLine("       Skill options: [--skills-root <global-directory>] [--skill <name> [--skill-args <text>]]");
         return 2;
     }
 
@@ -89,25 +91,29 @@ internal static class ConsoleSessionCommands
             return Usage();
         }
 
+        var options = request.Options;
+        if (!options.EnableMcp && options.GlobalMcpConfiguration is not null)
+        {
+            return Usage();
+        }
+
+        var skills = await ConsoleSkills.LoadAsync(request.Root, options.GlobalSkillsRoot, cancellationToken);
+        var prompt = ConsoleSkills.PreparePrompt(options, skills);
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
-        if (!request.Options.EnableMcp)
+        if (!options.EnableMcp)
         {
-            if (request.Options.GlobalMcpConfiguration is not null)
-            {
-                return Usage();
-            }
-
-            var capabilities = ConsoleSessionBackends.Snapshot(backend);
+            var builtIn = ConsoleSessionBackends.Snapshot(backend);
+            var capabilities = skills.AddCapabilities(builtIn);
             var configuration = new SessionCreateRequest(cwd, backend, capabilities);
             var metadata = await store.CreateAsync(configuration, cancellationToken);
             await Console.Out.WriteLineAsync($"Session {metadata.Id:D}");
-            var run = new RunRequest(request.Root, metadata.Id, request.Options);
+            var run = new RunRequest(request.Root, metadata.Id, options) { PreparedPrompt = prompt };
             return await RunTurnAsync(project, run, cancellationToken);
         }
 
         using var http = McpTransportFactory.CreateHttpInvoker();
-        var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, request.Options);
+        var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, options);
         McpHub? mcp = null;
         var admission = await project.CreateAsync(CreateWithCatalogAsync, DisposeMcpAsync, cancellationToken);
         if (admission.Access is null)
@@ -118,13 +124,14 @@ internal static class ConsoleSessionCommands
         await using var access = admission.Access;
         await using var activeMcp = mcp;
         await Console.Out.WriteLineAsync($"Session {access.Metadata.Id:D}");
-        var turn = new ActiveTurn(request.Root, request.Options, activeMcp);
+        var turn = new ActiveTurn(request.Root, options, activeMcp) { PreparedPrompt = prompt };
         return await ExecuteTurnAsync(access, turn, cancellationToken);
 
         async ValueTask<SessionMetadata> CreateWithCatalogAsync(CancellationToken token)
         {
             mcp = await ConsoleMcp.ActivateAsync(mcpRequest, http, token);
-            var capabilities = ConsoleSessionBackends.Snapshot(backend, mcp);
+            var discovered = ConsoleSessionBackends.Snapshot(backend, mcp);
+            var capabilities = skills.AddCapabilities(discovered);
             var configuration = new SessionCreateRequest(cwd, backend, capabilities);
             return await store.CreateAsync(configuration, token);
         }
@@ -150,7 +157,7 @@ internal static class ConsoleSessionCommands
             return ReportReadOnly(access.ActiveLease);
         }
 
-        var turn = new ActiveTurn(request.Root, request.Options, null);
+        var turn = new ActiveTurn(request.Root, request.Options, null) { PreparedPrompt = request.PreparedPrompt };
         return await ExecuteTurnAsync(access, turn, cancellationToken);
     }
 
@@ -175,11 +182,19 @@ internal static class ConsoleSessionCommands
         {
             var expected = ConsoleSessionBackends.Snapshot(metadata.Backend);
             var builtInTools = metadata.Capabilities.Tools.Where(name => !name.StartsWith(McpHub.ToolNamePrefix, StringComparison.Ordinal));
+            var builtInFeatures = metadata.Capabilities.Features.Where(feature => !SkillCatalog.IsSkillFeature(feature));
             if (!builtInTools.SequenceEqual(expected.Tools, StringComparer.Ordinal) ||
-                !metadata.Capabilities.Features.SequenceEqual(expected.Features, StringComparer.Ordinal))
+                !builtInFeatures.SequenceEqual(expected.Features, StringComparer.Ordinal))
             {
                 throw new AgentBackendException("session_capability_mismatch", "Stored capabilities differ from the console runtime.");
             }
+        }
+
+        var prompt = request.PreparedPrompt ?? options.Prompt;
+        if (request.PreparedPrompt is null && options.Skill is not null)
+        {
+            var skills = await ConsoleSkills.LoadAsync(request.Root, options.GlobalSkillsRoot, cancellationToken);
+            prompt = ConsoleSkills.PreparePrompt(options, skills, metadata.Capabilities);
         }
 
         using var http = McpTransportFactory.CreateHttpInvoker();
@@ -200,7 +215,7 @@ internal static class ConsoleSessionCommands
         var host = new ReferenceHost(Console.Out, false, input);
         var binding = access.CreateBinding();
         await using var session = new AgentSession(backend, host, binding);
-        var turnRequest = new TurnRequest(options.Prompt, context, options.Mode)
+        var turnRequest = new TurnRequest(prompt, context, options.Mode)
         {
             Execution = options.Execution,
             ToolPolicy = policy
@@ -239,7 +254,11 @@ internal static class ConsoleSessionCommands
     private sealed record RunRequest(string Root, Guid Id, ConsoleSessionOptions Options)
     {
         public SessionLeaseInfo? Expected { get; init; }
+        public string? PreparedPrompt { get; init; }
     }
 
-    private sealed record ActiveTurn(string Root, ConsoleSessionOptions Options, McpHub? Mcp);
+    private sealed record ActiveTurn(string Root, ConsoleSessionOptions Options, McpHub? Mcp)
+    {
+        public string? PreparedPrompt { get; init; }
+    }
 }

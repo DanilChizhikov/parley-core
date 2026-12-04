@@ -1,5 +1,6 @@
 using System.Globalization;
 using Parley.Core;
+using Parley.Core.Skills;
 
 namespace Parley.ConsoleHost;
 
@@ -10,6 +11,8 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
     public bool Interactive { get; init; }
     public bool EnableMcp { get; init; }
     public string? GlobalMcpConfiguration { get; init; }
+    public string? GlobalSkillsRoot { get; init; }
+    public SkillInvocation? Skill { get; init; }
     public TurnExecutionOptions Execution { get; init; } = new()
     {
         Deadline = TimeSpan.FromMinutes(5),
@@ -38,7 +41,8 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
                     throw Invalid();
                 }
             }
-            else if (argument is "--backend" or "--mode" or "--timeout-seconds" or "--tool-timeout-seconds" or "--mcp-config")
+            else if (argument is "--backend" or "--mode" or "--timeout-seconds" or "--tool-timeout-seconds" or "--mcp-config" or
+                "--skills-root" or "--skill" or "--skill-args")
             {
                 if (++i == separator || !options.TryAdd(argument, arguments[i]))
                 {
@@ -52,7 +56,11 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
         }
 
         var text = string.Join(' ', arguments[(separator + 1)..]);
-        if (string.IsNullOrWhiteSpace(text))
+        var skillName = options.GetValueOrDefault("--skill");
+        var skillArguments = options.GetValueOrDefault("--skill-args");
+        var skillsRoot = options.GetValueOrDefault("--skills-root");
+        if (string.IsNullOrWhiteSpace(text) || skillName is not null && string.IsNullOrWhiteSpace(skillName) ||
+            skillsRoot is not null && string.IsNullOrWhiteSpace(skillsRoot) || skillName is null && skillArguments is not null)
         {
             throw Invalid();
         }
@@ -73,12 +81,15 @@ internal sealed record ConsoleSessionOptions(string Prompt, string[] BackendArgu
             ToolDeadline = ParseDeadline(toolTimeout, 30)
         };
         var backendArguments = backend.ToArray();
+        var invocation = skillName is null ? null : new SkillInvocation(skillName, skillArguments ?? string.Empty);
         return new ConsoleSessionOptions(text, backendArguments)
         {
             Backend = options.GetValueOrDefault("--backend"),
             Interactive = options.ContainsKey("--interactive"),
             EnableMcp = options.ContainsKey("--mcp"),
             GlobalMcpConfiguration = options.GetValueOrDefault("--mcp-config"),
+            GlobalSkillsRoot = skillsRoot,
+            Skill = invocation,
             Mode = mode,
             Execution = execution
         };
