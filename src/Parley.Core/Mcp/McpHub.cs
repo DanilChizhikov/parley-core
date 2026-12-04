@@ -60,6 +60,7 @@ namespace Parley.Core.Mcp
         {
             var call = invocation.Call;
             if (Volatile.Read(ref _disposed) == 0 &&
+                invocation.Mode is PermissionMode.Manual or PermissionMode.AcceptEdits &&
                 string.Equals(invocation.Session.WorkingDirectory, _workingDirectory, StringComparison.Ordinal) &&
                 _tools.TryGetValue(call.Name, out var tool))
             {
@@ -99,9 +100,8 @@ namespace Parley.Core.Mcp
             }
             catch (Exception error)
             {
-                await connection.DisposeAsync(reportClosed: false).ConfigureAwait(false);
                 var code = error is OperationCanceledException ? "mcp_connection_cancelled" : SafeCode(error);
-                connection.Report(McpServerState.Failed, code);
+                await connection.DisposeAsync(code).ConfigureAwait(false);
             }
 
             return connection;
@@ -114,7 +114,7 @@ namespace Parley.Core.Mcp
 
         private static Task DisposeAsync(IEnumerable<ServerConnection> connections)
         {
-            var disposals = connections.Select(connection => connection.DisposeAsync(reportClosed: true));
+            var disposals = connections.Select(connection => connection.DisposeAsync());
             return Task.WhenAll(disposals);
         }
 
@@ -160,26 +160,34 @@ namespace Parley.Core.Mcp
                 }
             }
 
-            internal async Task DisposeAsync(bool reportClosed)
+            internal async Task DisposeAsync(string? connectionFailure = null)
             {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0 || Client is null)
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 {
                     return;
                 }
 
                 try
                 {
-                    await Client.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception)
-                {
-                }
-                finally
-                {
-                    if (reportClosed)
+                    if (Client is not null)
                     {
-                        Report(McpServerState.Closed);
+                        await Client.DisposeAsync().ConfigureAwait(false);
                     }
+                }
+                catch (Exception error)
+                {
+                    var code = error is AgentBackendException { Code: "mcp_shutdown_timeout" } ? "mcp_shutdown_timeout" : "mcp_shutdown_failed";
+                    Report(McpServerState.Failed, code);
+                    return;
+                }
+
+                if (connectionFailure is not null)
+                {
+                    Report(McpServerState.Failed, connectionFailure);
+                }
+                else if (Client is not null)
+                {
+                    Report(McpServerState.Closed);
                 }
             }
         }

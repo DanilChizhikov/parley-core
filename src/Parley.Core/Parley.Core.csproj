@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Parley.Console" />
     <PackageReference Include="Newtonsoft.Json" Version="[13.0.2,14.0.0)" />
   </ItemGroup>
 </Project>

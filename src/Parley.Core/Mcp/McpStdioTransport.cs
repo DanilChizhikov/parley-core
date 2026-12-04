@@ -147,7 +147,16 @@ namespace Parley.Core.Mcp
                 catch (Exception exception) when (exception is IOException or OperationCanceledException)
                 {
                     using var termination = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    await _process.TerminateAsync(termination.Token).ConfigureAwait(false);
+                    try
+                    {
+                        await _process.TerminateAsync(termination.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception error)
+                    {
+                        var code = error is OperationCanceledException && termination.IsCancellationRequested
+                            ? "mcp_shutdown_timeout" : "mcp_shutdown_failed";
+                        throw new AgentBackendException(code, "The MCP process did not shut down normally.");
+                    }
                 }
             }
             finally
@@ -155,6 +164,10 @@ namespace Parley.Core.Mcp
                 try
                 {
                     await _process.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    throw new AgentBackendException("mcp_shutdown_failed", "The host could not dispose the MCP process.");
                 }
                 finally
                 {

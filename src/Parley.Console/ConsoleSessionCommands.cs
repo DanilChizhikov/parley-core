@@ -89,38 +89,81 @@ internal static class ConsoleSessionCommands
             return Usage();
         }
 
-        using var http = McpTransportFactory.CreateHttpInvoker();
-        var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, request.Options);
-        await using var mcp = await ConsoleMcp.ActivateAsync(mcpRequest, http, cancellationToken);
-        var capabilities = ConsoleSessionBackends.Snapshot(backend, mcp);
-        var configuration = new SessionCreateRequest(cwd, backend, capabilities);
-        var metadata = await store.CreateAsync(configuration, cancellationToken);
-        await Console.Out.WriteLineAsync($"Session {metadata.Id:D}");
-        var run = new RunRequest(request.Root, metadata.Id, request.Options) { ActivatedMcp = mcp };
-        return await RunTurnAsync(store, run, cancellationToken);
-    }
-
-    private static async Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
-    {
-        var store = new FileSessionStore(request.Root);
-        return await RunTurnAsync(store, request, cancellationToken);
-    }
-
-    private static async Task<int> RunTurnAsync(FileSessionStore store, RunRequest request, CancellationToken cancellationToken)
-    {
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
+        if (!request.Options.EnableMcp)
+        {
+            if (request.Options.GlobalMcpConfiguration is not null)
+            {
+                return Usage();
+            }
+
+            var capabilities = ConsoleSessionBackends.Snapshot(backend);
+            var configuration = new SessionCreateRequest(cwd, backend, capabilities);
+            var metadata = await store.CreateAsync(configuration, cancellationToken);
+            await Console.Out.WriteLineAsync($"Session {metadata.Id:D}");
+            var run = new RunRequest(request.Root, metadata.Id, request.Options);
+            return await RunTurnAsync(project, run, cancellationToken);
+        }
+
+        using var http = McpTransportFactory.CreateHttpInvoker();
+        var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, request.Options);
+        McpHub? mcp = null;
+        var admission = await project.CreateAsync(CreateWithCatalogAsync, DisposeMcpAsync, cancellationToken);
+        if (admission.Access is null)
+        {
+            return ReportReadOnly(admission.Active);
+        }
+
+        await using var access = admission.Access;
+        await using var activeMcp = mcp;
+        await Console.Out.WriteLineAsync($"Session {access.Metadata.Id:D}");
+        var turn = new ActiveTurn(request.Root, request.Options, activeMcp);
+        return await ExecuteTurnAsync(access, turn, cancellationToken);
+
+        async ValueTask<SessionMetadata> CreateWithCatalogAsync(CancellationToken token)
+        {
+            mcp = await ConsoleMcp.ActivateAsync(mcpRequest, http, token);
+            var capabilities = ConsoleSessionBackends.Snapshot(backend, mcp);
+            var configuration = new SessionCreateRequest(cwd, backend, capabilities);
+            return await store.CreateAsync(configuration, token);
+        }
+
+        ValueTask DisposeMcpAsync() => mcp?.DisposeAsync() ?? default;
+    }
+
+    private static Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
+    {
+        var store = new FileSessionStore(request.Root);
+        var locks = new OperatingSystemSessionFileLocks();
+        var project = new ProjectSessionStore(store, locks);
+        return RunTurnAsync(project, request, cancellationToken);
+    }
+
+    private static async Task<int> RunTurnAsync(ProjectSessionStore project, RunRequest request, CancellationToken cancellationToken)
+    {
         await using var access = request.Expected is null
             ? await project.AcquireAsync(request.Id, cancellationToken)
             : await project.TakeoverAsync(request.Expected, cancellationToken);
         if (!access.IsWritable)
         {
-            Console.Error.WriteLine(access.ActiveLease is { } active
-                ? $"Read-only. Active session {active.SessionId:D}, generation {active.Generation:D}."
-                : "The requested lease generation is no longer current.");
-            return 1;
+            return ReportReadOnly(access.ActiveLease);
         }
 
+        var turn = new ActiveTurn(request.Root, request.Options, null);
+        return await ExecuteTurnAsync(access, turn, cancellationToken);
+    }
+
+    private static int ReportReadOnly(SessionLeaseInfo? lease)
+    {
+        Console.Error.WriteLine(lease is { } active
+            ? $"Read-only. Active session {active.SessionId:D}, generation {active.Generation:D}."
+            : "The requested lease generation is no longer current.");
+        return 1;
+    }
+
+    private static async Task<int> ExecuteTurnAsync(SessionAccess access, ActiveTurn request, CancellationToken cancellationToken)
+    {
         var options = request.Options;
         var metadata = access.Metadata;
         if (options.Backend is not null && options.Backend != metadata.Backend)
@@ -141,10 +184,10 @@ internal static class ConsoleSessionCommands
 
         using var http = McpTransportFactory.CreateHttpInvoker();
         var mcpRequest = new ConsoleMcpRequest(request.Root, metadata.WorkingDirectory, metadata.Backend, options);
-        await using var resumedMcp = request.ActivatedMcp is null
+        await using var resumedMcp = request.Mcp is null
             ? await ConsoleMcp.ActivateAsync(mcpRequest, http, cancellationToken)
             : null;
-        var mcp = request.ActivatedMcp ?? resumedMcp;
+        var mcp = request.Mcp ?? resumedMcp;
         var builtIn = ConsoleSessionBackends.Tools;
         var registry = mcp is null ? new ToolRegistry(builtIn) : new ToolRegistry(builtIn, mcp);
         IBoundedToolExecutor executor = mcp is null ? builtIn : new ConsoleMcpTools(builtIn, mcp);
@@ -196,7 +239,7 @@ internal static class ConsoleSessionCommands
     private sealed record RunRequest(string Root, Guid Id, ConsoleSessionOptions Options)
     {
         public SessionLeaseInfo? Expected { get; init; }
-
-        public McpHub? ActivatedMcp { get; init; }
     }
+
+    private sealed record ActiveTurn(string Root, ConsoleSessionOptions Options, McpHub? Mcp);
 }

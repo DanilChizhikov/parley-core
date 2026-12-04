@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using NSubstitute;
 using Parley.ConsoleHost;
 using Parley.Core.Mcp;
 
@@ -67,6 +68,96 @@ public sealed class McpStdioTests
         {
             directory.Delete(true);
         }
+    }
+
+    [TestMethod]
+    public async Task StdioForcesAndReapsServerThatIgnoresClosedInput()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The stdio fixture requires a Unix Python launcher.");
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var directory = Directory.CreateTempSubdirectory("parley-mcp-force-");
+        try
+        {
+            var cwd = directory.FullName;
+            var script = Path.Combine(cwd, "server.py");
+            var fixture = Fixture + "\nimport time\ntime.sleep(60)\n";
+            await File.WriteAllTextAsync(script, fixture, token);
+            var configuration = CreateConfiguration(script);
+            var loaded = await McpTests.LoadAsync(configuration, null, token);
+            var secrets = McpTests.SecretStore("unused");
+            using var http = McpTransportFactory.CreateHttpInvoker();
+            var processes = new ConsoleProcessRunner();
+            var factory = new McpTransportFactory(processes, http);
+            var activation = new McpActivation(cwd, secrets, factory);
+            await using var hub = await McpHub.ActivateAsync(loaded, activation, token);
+            Assert.AreEqual(McpServerState.Ready, hub.Statuses.Single().State);
+            var pidFile = Path.Combine(cwd, "server.pid");
+            var pid = int.Parse(await File.ReadAllTextAsync(pidFile, token));
+            using var process = Process.GetProcessById(pid);
+
+            await hub.DisposeAsync();
+
+            Assert.IsTrue(process.HasExited);
+            Assert.IsTrue(File.Exists(Path.Combine(cwd, "shutdown")));
+            Assert.AreEqual(McpServerState.Closed, hub.Statuses.Single().State);
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
+    [TestMethod]
+    public async Task StdioReportsFailedTerminationAndAwaitsHostDisposal()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var process = Substitute.For<IRunningProcess>();
+        process.StandardInput.Returns(Stream.Null);
+        process.StandardError.Returns(Stream.Null);
+        var empty = new MemoryStream();
+        process.StandardOutput.Returns(empty);
+        var failedWait = ValueTask.FromException<int>(new IOException("wait diagnostics"));
+        process.WaitForExitAsync(Arg.Any<CancellationToken>()).Returns(failedWait);
+        var failedTermination = ValueTask.FromException(new IOException("termination diagnostics"));
+        process.TerminateAsync(Arg.Any<CancellationToken>()).Returns(failedTermination);
+        var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.DisposeAsync().Returns(_ =>
+        {
+            disposing.TrySetResult();
+            return new ValueTask(disposed.Task);
+        });
+        var processes = Substitute.For<IProcessRunner>();
+        var running = new ValueTask<IRunningProcess>(process);
+        processes.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(running);
+        var configuration = CreateConfiguration("unused");
+        var loaded = await McpTests.LoadAsync(configuration, null, token);
+        var secrets = McpTests.SecretStore("unused");
+        using var http = McpTransportFactory.CreateHttpInvoker();
+        var factory = new McpTransportFactory(processes, http);
+        var activation = new McpActivation("/project", secrets, factory);
+
+        var connecting = McpHub.ActivateAsync(loaded, activation, token);
+        try
+        {
+            await disposing.Task.WaitAsync(token);
+            Assert.IsFalse(connecting.IsCompleted);
+        }
+        finally
+        {
+            disposed.TrySetResult();
+        }
+
+        await using var hub = await connecting;
+        var status = hub.Statuses.Single();
+        Assert.AreEqual(McpServerState.Failed, status.State);
+        Assert.AreEqual("mcp_shutdown_failed", status.Code);
     }
 
     private static Task<ToolCompleted> InvokeAsync(McpHub hub, (string Cwd, string Value) target, CancellationToken token)

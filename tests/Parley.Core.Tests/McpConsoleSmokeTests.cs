@@ -158,6 +158,61 @@ public sealed class McpConsoleSmokeTests
         }
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task CreateDoesNotContactMcpBeforeAdmission(bool linkedDirectory)
+    {
+        if (linkedDirectory && OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("The linked-directory fixture requires Unix symlinks.");
+        }
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        using var listener = StartListener();
+        var replay = new ConsoleReplay(listener);
+        var serving = replay.ServeAsync(token);
+        var directory = Directory.CreateTempSubdirectory("parley-mcp-admission-");
+        try
+        {
+            var root = directory.FullName;
+            var origin = listener.Prefixes.Single();
+            await WriteConfigurationAsync(root, origin, token);
+            var store = new FileSessionStore(root);
+            var capabilities = new SessionCapabilitySnapshot([], []);
+            var configuration = new SessionCreateRequest(root, "reference", capabilities);
+            var metadata = await store.CreateAsync(configuration, token);
+            var locks = new OperatingSystemSessionFileLocks();
+            var project = new ProjectSessionStore(store, locks);
+            await using var owner = linkedDirectory ? null : await project.AcquireAsync(metadata.Id, token);
+            var cwd = root;
+            if (linkedDirectory)
+            {
+                var link = Path.Combine(root, "link");
+                Directory.CreateSymbolicLink(link, root);
+                cwd = link;
+            }
+
+            var endpoint = origin + "v1";
+            var create = new[] { "session", "create", root, cwd, "--backend", "openai", "--endpoint", endpoint,
+                "--model", "test", "--mcp", "--", "never start MCP" };
+            var result = await RunConsoleAsync(create, null, token);
+
+            Assert.AreEqual(1, result.ExitCode, result.Output + result.Error);
+            var reason = linkedDirectory ? "tool_working_directory_invalid" : "Read-only.";
+            StringAssert.Contains(result.Error, reason);
+            Assert.AreEqual(0, replay.McpRequests.Count);
+            Assert.AreEqual(0, replay.ModelRequests.Count);
+            var sessions = Path.Combine(root, ".parley", "sessions");
+            Assert.AreEqual(1, Directory.GetDirectories(sessions).Length);
+        }
+        finally
+        {
+            await CleanUpAsync(deadline, serving, directory);
+        }
+    }
+
     private static async Task WriteConfigurationAsync(string root, string origin, CancellationToken token)
     {
         var directory = Path.Combine(root, ".parley");

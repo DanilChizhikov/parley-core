@@ -24,6 +24,15 @@ internal static class ConsoleMcp
             throw new AgentBackendException("mcp_activation_denied", "The backend or session mode does not allow MCP activation.");
         }
 
+        try
+        {
+            ToolPathBoundary.CanonicalDirectory(request.WorkingDirectory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new AgentBackendException("tool_working_directory_invalid", "MCP activation requires a valid working directory without links.");
+        }
+
         var paths = new McpConfigurationPaths(request.ProjectRoot, Environment.CurrentDirectory)
         {
             GlobalConfiguration = options.GlobalMcpConfiguration

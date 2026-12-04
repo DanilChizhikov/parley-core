@@ -25,6 +25,39 @@ namespace Parley.Core
             _locks = locks ?? throw new ArgumentNullException(nameof(locks));
         }
 
+        internal async ValueTask<(SessionAccess? Access, SessionLeaseInfo? Active)> CreateAsync(
+            Func<CancellationToken, ValueTask<SessionMetadata>> create, Func<ValueTask> abort, CancellationToken token)
+        {
+            Directory.CreateDirectory(_files.DirectoryPath);
+            using (await LockGateAsync(token).ConfigureAwait(false))
+            {
+                var active = _files.Read();
+                if (active is not null && IsLive(active))
+                {
+                    return (null, active);
+                }
+            }
+
+            using var turn = await LockTurnAsync(token).ConfigureAwait(false);
+            using var gate = await LockGateAsync(token).ConfigureAwait(false);
+            var current = _files.Read();
+            if (current is not null && IsLive(current))
+            {
+                return (null, current);
+            }
+
+            try
+            {
+                var metadata = await create(token).ConfigureAwait(false);
+                return (Acquire(metadata, current), null);
+            }
+            catch
+            {
+                await abort().ConfigureAwait(false);
+                throw;
+            }
+        }
+
         public ValueTask<SessionAccess> AcquireAsync(Guid sessionId, CancellationToken cancellationToken) =>
             OpenAsync(sessionId, null, cancellationToken);
 

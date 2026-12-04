@@ -107,6 +107,14 @@ namespace Parley.Core.Mcp
                         }
 
                         secrets.Add(resolved);
+                        if (Endpoint is not null && entry.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) &&
+                            System.Net.Http.Headers.AuthenticationHeaderValue.TryParse(resolved, out var authorization) &&
+                            !string.IsNullOrWhiteSpace(authorization.Parameter) &&
+                            (authorization.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase) ||
+                                authorization.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            secrets.Add(authorization.Parameter);
+                        }
                     }
                     else
                     {

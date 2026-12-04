@@ -215,6 +215,98 @@ public sealed class McpTests
         }
     }
 
+    [TestMethod]
+    [DataRow("Bearer")]
+    [DataRow("Basic")]
+    public async Task HttpRedactsAuthorizationCredentialWithoutItsScheme(string scheme)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var authorization = $"{scheme} {Credential}";
+        var secrets = Substitute.For<ISecretStore>();
+        var secret = new ValueTask<string?>(authorization);
+        secrets.GetAsync("http-key", Arg.Any<CancellationToken>()).Returns(secret);
+        var handler = new ScriptedHttp { Authorization = authorization, EchoCredential = true };
+        using var http = new HttpMessageInvoker(handler);
+        var configuration = await LoadAsync(HttpConfiguration, null, token);
+        var processes = Substitute.For<IProcessRunner>();
+        var factory = new McpTransportFactory(processes, http);
+        var activation = new McpActivation("/project", secrets, factory);
+        await using var hub = await McpHub.ActivateAsync(configuration, activation, token);
+
+        Assert.AreEqual(McpServerState.Ready, hub.Statuses.Single().State);
+        var tool = hub.Tools[0];
+        Assert.IsFalse(tool.Name.Contains(Credential));
+        Assert.IsFalse(tool.Description.Contains(Credential));
+        Assert.IsFalse(tool.ParametersJson.Contains(Credential));
+        StringAssert.Contains(tool.Description, "[redacted]");
+        StringAssert.Contains(tool.ParametersJson, "[redacted]");
+        var result = await InvokeAsync(hub, token);
+        Assert.IsFalse(result.Result.Contains(Credential));
+        Assert.AreEqual(3, result.Result.Split("[redacted]", StringSplitOptions.None).Length);
+    }
+
+    [TestMethod]
+    public async Task VerifiedCompositeExecutorCannotRouteFullAutoThroughManualMcpHub()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        using var directory = new TestDirectory();
+        var cwd = directory.Path;
+        var configuration = await LoadAsync(StdIoConfiguration, null, token);
+        var secrets = SecretStore("unused");
+        var transports = new RecordingFactory();
+        var activation = new McpActivation(cwd, secrets, transports);
+        await using var hub = await McpHub.ActivateAsync(configuration, activation, token);
+        var store = new FileSessionStore(cwd);
+        var snapshot = new SessionCapabilitySnapshot([], [SessionToolPolicy.WorktreeCapability]);
+        var request = new SessionCreateRequest(cwd, "test", snapshot);
+        var metadata = await store.CreateAsync(request, token);
+        var locks = new OperatingSystemSessionFileLocks();
+        var project = new ProjectSessionStore(store, locks);
+        await using var access = await project.AcquireAsync(metadata.Id, token);
+        var registry = new ToolRegistry(hub);
+        var executor = new CompositeExecutor(hub);
+        var policy = new SessionToolPolicy(access, registry, executor);
+        var call = new ToolCall("tool-call", hub.Tools.Single().Name, "{}");
+        var sink = new ApprovalSink { Approve = true };
+
+        var automatic = await policy.DispatchAsync(call, (PermissionMode.FullAuto, sink), token);
+        Assert.IsTrue(automatic.IsError);
+        Assert.AreEqual(0, transports.ToolCalls);
+        var manual = await policy.DispatchAsync(call, (PermissionMode.Manual, sink), token);
+        Assert.IsFalse(manual.IsError);
+        Assert.AreEqual(1, transports.ToolCalls);
+    }
+
+    private sealed class CompositeExecutor(McpHub hub) : IWorktreeToolExecutor
+    {
+        public ValueTask<bool> VerifyWorktreeAsync(SessionMetadata session, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(true);
+
+        public bool ValidateArguments(ToolCall call) => call.Name == "local" || hub.ValidateArguments(call);
+
+        public ValueTask<ToolCompleted> ExecuteAsync(BoundedToolInvocation invocation, CancellationToken cancellationToken)
+        {
+            if (invocation.Call.Name == "local")
+            {
+                var result = new ToolCompleted(invocation.Call.Id, "Local result", false);
+                return ValueTask.FromResult(result);
+            }
+
+            return hub.ExecuteAsync(invocation, cancellationToken);
+        }
+    }
+
+    private sealed class TestDirectory : IDisposable
+    {
+        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("parley-mcp-composite-");
+
+        internal string Path => _directory.FullName;
+
+        public void Dispose() => _directory.Delete(true);
+    }
+
     internal static Task<McpConfiguration> LoadAsync(string project, string? global, CancellationToken token)
     {
         var temporary = Path.GetTempPath();
@@ -360,6 +452,10 @@ public sealed class McpTests
 
         public string? Failure { get; init; }
 
+        public string Authorization { get; init; } = Credential;
+
+        public bool EchoCredential { get; init; }
+
         public TaskCompletionSource CallStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public long? ToolCallId { get; private set; }
@@ -367,7 +463,7 @@ public sealed class McpTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Assert.AreEqual(Credential, request.Headers.GetValues("Authorization").Single());
+            Assert.AreEqual(Authorization, request.Headers.GetValues("Authorization").Single());
             Assert.AreEqual("demo", request.Headers.GetValues("X-Mode").Single());
             if (request.Method == HttpMethod.Delete)
             {
@@ -402,8 +498,14 @@ public sealed class McpTests
 
             if (method == "tools/list")
             {
+                var first = Tool(EchoCredential ? Credential : "one");
+                if (EchoCredential)
+                {
+                    first["inputSchema"]!["description"] = Credential;
+                }
+
                 var result = rpc["params"]?["cursor"] is null
-                    ? new JObject { ["tools"] = new JArray(Tool("one")), ["nextCursor"] = "next" }
+                    ? new JObject { ["tools"] = new JArray(first), ["nextCursor"] = "next" }
                     : new JObject { ["tools"] = new JArray(Tool("two")) };
                 var reply = Reply(rpc["id"], result);
                 return Response(reply, stream: true);
@@ -417,6 +519,11 @@ public sealed class McpTests
                 ["content"] = new JArray(new JObject { ["type"] = "text", ["text"] = Credential }),
                 ["isError"] = true
             };
+            if (EchoCredential)
+            {
+                payload["structuredContent"] = new JObject { ["value"] = Credential };
+            }
+
             if (Failure == "cancel")
             {
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);

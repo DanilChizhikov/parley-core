@@ -169,7 +169,7 @@ namespace Parley.Core
                 return Failure(execution.Original, "Invalid approved arguments or paths outside the working directory.");
             }
 
-            invocation = invocation with { ApprovalMessage = execution.Message };
+            invocation = invocation with { ApprovalMessage = execution.Message, Mode = execution.Mode };
             await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             try
