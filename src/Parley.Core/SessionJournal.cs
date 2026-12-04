@@ -48,6 +48,14 @@ namespace Parley.Core
             await PublishAsync(message, record).ConfigureAwait(false);
         }
 
+        public ValueTask CommitBackendSessionAsync(BackendSessionStarted started, Guid turnId)
+        {
+            ThrowIfFailed();
+            var committed = started with { IsPending = false };
+            var record = BackendSession(committed, turnId);
+            return AppendAsync(record);
+        }
+
         private async ValueTask PublishAsync(SessionEvent message, SessionRecord? record)
         {
             if (record is not null)
@@ -99,11 +107,7 @@ namespace Parley.Core
                 BackendEventReceived { Event: ToolCompleted value } =>
                     new SessionRecord("tool_completed", turn) { CallId = value.CallId, Result = value.Result, IsError = value.IsError },
                 BackendEventReceived { Event: BackendSessionStarted value } =>
-                    new SessionRecord("backend_session_started", turn)
-                    {
-                        BackendSessionId = value.BackendSessionId,
-                        GovernedSnapshot = value.GovernedSnapshot
-                    },
+                    BackendSession(value, turn),
                 BackendEventReceived { Event: BackendNotice value } =>
                     new SessionRecord("notice", turn) { Code = value.Code, Text = value.Message },
                 BackendEventReceived { Event: UsageReported value } =>
@@ -118,6 +122,16 @@ namespace Parley.Core
                 },
                 TurnFinished value => new SessionRecord("turn_finished", turn) { Status = value.Status.ToString() },
                 _ => null
+            };
+        }
+
+        private static SessionRecord BackendSession(BackendSessionStarted started, Guid turnId)
+        {
+            var kind = started.IsPending ? "backend_session_pending" : "backend_session_started";
+            return new SessionRecord(kind, turnId)
+            {
+                BackendSessionId = started.BackendSessionId,
+                GovernedSnapshot = started.GovernedSnapshot
             };
         }
 

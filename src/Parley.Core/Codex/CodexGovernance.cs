@@ -16,6 +16,7 @@ namespace Parley.Core.Codex
         private readonly SessionAccess _access;
         private readonly JObject _policy;
         private JObject? _saved;
+        private string? _pendingThreadId;
 
         private CodexGovernance(SessionToolPolicy policy, string home)
         {
@@ -115,10 +116,7 @@ namespace Parley.Core.Codex
             var path = (string?)thread?["path"];
             var cwd = (string?)_policy["cwd"];
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
-            if (!Guid.TryParseExact(id, "D", out _) || path is null || !Path.IsPathRooted(path) ||
-                !string.Equals(path, Path.GetFullPath(path), StringComparison.Ordinal) ||
-                !IsWithin(path, Path.Combine(Home, "sessions")) ||
-                !Path.GetFileName(path).EndsWith("-" + id + ".jsonl", StringComparison.Ordinal) ||
+            if (!IsRolloutPath(id, path) ||
                 !SameDirectory(thread?["cwd"], cwd!) || !SameDirectory(response["cwd"], cwd!) ||
                 !JToken.DeepEquals(thread?["sessionId"], new JValue(id)) ||
                 !JToken.DeepEquals(thread?["ephemeral"], new JValue(false)) ||
@@ -132,7 +130,7 @@ namespace Parley.Core.Codex
                 throw Invalid();
             }
 
-            var snapshot = Snapshot(id!, path);
+            var snapshot = Snapshot(id!, path!);
             if (_saved is not null)
             {
                 if (!JToken.DeepEquals(_saved, snapshot))
@@ -142,14 +140,20 @@ namespace Parley.Core.Codex
 
                 await VerifyRolloutAsync(token).ConfigureAwait(false);
             }
-            else if (File.Exists(path))
+            else if (id == _pendingThreadId || File.Exists(path))
             {
                 throw Invalid();
             }
 
             var serialized = snapshot.ToString(Formatting.None);
-            return new BackendSessionStarted(id!) { GovernedSnapshot = serialized };
+            return new BackendSessionStarted(id!) { GovernedSnapshot = serialized, IsPending = _saved is null };
         }
+
+        private bool IsRolloutPath(string? id, string? path) =>
+            Guid.TryParseExact(id, "D", out _) && path is not null && Path.IsPathRooted(path) &&
+            string.Equals(path, Path.GetFullPath(path), StringComparison.Ordinal) &&
+            IsWithin(path, Path.Combine(Home, "sessions")) &&
+            Path.GetFileName(path).EndsWith("-" + id + ".jsonl", StringComparison.Ordinal);
 
         private bool ValidEnvironments(JToken? environments, string cwd)
         {
@@ -189,12 +193,13 @@ namespace Parley.Core.Codex
 
         private async Task LoadAsync(string? requested, CancellationToken token)
         {
+            (SessionRecord Record, string Path)? pending = null;
             try
             {
                 await foreach (var entry in _access.ReadHistoryAsync(cancellationToken: token).ConfigureAwait(false))
                 {
                     var record = entry.Record;
-                    if (record.Kind != "backend_session_started")
+                    if (record.Kind is not ("backend_session_started" or "backend_session_pending"))
                     {
                         if (_saved is null && record.Kind == "turn_finished" && record.Status == nameof(TurnStatus.Completed))
                         {
@@ -212,13 +217,31 @@ namespace Parley.Core.Codex
                     var snapshot = ToolJson.ParseObject(record.GovernedSnapshot);
                     var id = (string?)snapshot["threadId"];
                     var path = (string?)snapshot["rollout"];
-                    if (id is null || path is null || id != record.BackendSessionId ||
-                        !JToken.DeepEquals(snapshot, Snapshot(id, path)) ||
+                    if (!IsRolloutPath(id, path) || id != record.BackendSessionId ||
+                        !JToken.DeepEquals(snapshot, Snapshot(id!, path!)) ||
                         (_saved is not null && !JToken.DeepEquals(_saved, snapshot)))
                     {
                         throw Invalid();
                     }
 
+                    if (record.Kind == "backend_session_pending")
+                    {
+                        if (_saved is not null || pending?.Record.BackendSessionId == id)
+                        {
+                            throw Invalid();
+                        }
+
+                        pending = (record, path!);
+                        continue;
+                    }
+
+                    if (pending is { Record: var candidate } && (candidate.TurnId != record.TurnId ||
+                        candidate.GovernedSnapshot != record.GovernedSnapshot))
+                    {
+                        throw Invalid();
+                    }
+
+                    pending = null;
                     _saved = snapshot;
                 }
             }
@@ -235,6 +258,15 @@ namespace Parley.Core.Codex
             if (_saved is not null)
             {
                 await VerifyRolloutAsync(token).ConfigureAwait(false);
+            }
+            else if (pending is { } candidate)
+            {
+                if (File.Exists(candidate.Path))
+                {
+                    throw Invalid();
+                }
+
+                _pendingThreadId = candidate.Record.BackendSessionId;
             }
         }
 

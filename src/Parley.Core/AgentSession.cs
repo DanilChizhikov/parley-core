@@ -68,7 +68,8 @@ namespace Parley.Core
                     await access.EnsureWritableAsync().ConfigureAwait(false);
                 }
 
-                var result = _binding is not null && request.ToolPolicy is null && Codex.CodexGovernance.IsMarked(_binding.Metadata)
+                var metadata = access?.Metadata ?? _binding?.Metadata;
+                var result = metadata is not null && request.ToolPolicy is null && Codex.CodexGovernance.IsMarked(metadata)
                     ? new TurnFinished(turnId, TurnStatus.Failed, "codex_governed_policy_required")
                     : await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
                 await sink.FinishAsync(result).ConfigureAwait(false);

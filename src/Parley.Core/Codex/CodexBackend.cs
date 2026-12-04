@@ -79,6 +79,13 @@ namespace Parley.Core.Codex
 
                 var model = _options.Model ?? (string?)response["model"];
                 var parameters = TurnParameters(request, threadId!, model);
+                if (started.IsPending)
+                {
+                    var persistentSink = (TurnSink)sink;
+                    await persistentSink.CommitBackendSessionAsync(started, cancellationToken).ConfigureAwait(false);
+                    await policy!.Access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 var turn = new CodexTurn(rpc, sink, policy);
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }

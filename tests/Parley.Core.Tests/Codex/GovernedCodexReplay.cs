@@ -4,10 +4,11 @@ using Parley.Core.Codex;
 
 namespace Parley.Core.Tests;
 
-internal sealed class GovernedCodexReplay(CodexReplay process, ToolPolicyReplaySession stored) : IGovernedCodexRunner
+internal sealed class GovernedCodexReplay(
+    CodexReplay process, ToolPolicyReplaySession stored, string threadId = GovernedCodexReplay.ThreadId) : IGovernedCodexRunner
 {
     public const string ThreadId = "01a23efe-a777-7be3-9daf-a58ae1ae90ff";
-    public string PathOnDisk => Path.Combine(stored.CodexHome, "sessions", $"rollout-2026-12-04T10-00-06-{ThreadId}.jsonl");
+    public string PathOnDisk => Path.Combine(stored.CodexHome, "sessions", $"rollout-2026-12-04T10-00-06-{threadId}.jsonl");
 
     public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken) =>
         throw new InvalidOperationException("A governed turn must use the governed runtime.");
@@ -21,7 +22,7 @@ internal sealed class GovernedCodexReplay(CodexReplay process, ToolPolicyReplayS
     public string Line(int index)
     {
         var replay = CodexReplay.Load("governed");
-        return replay[index].Replace("$THREAD", ThreadId, StringComparison.Ordinal)
+        return replay[index].Replace("$THREAD", threadId, StringComparison.Ordinal)
             .Replace("$ROLLOUT", Escape(PathOnDisk), StringComparison.Ordinal)
             .Replace("$CWD", Escape(stored.Owner.Metadata.WorkingDirectory), StringComparison.Ordinal)
             .Replace("$HOME", Escape(stored.CodexHome), StringComparison.Ordinal);
@@ -51,7 +52,7 @@ internal sealed class GovernedCodexReplay(CodexReplay process, ToolPolicyReplayS
         Directory.CreateDirectory(Path.GetDirectoryName(PathOnDisk)!);
         var payload = new JsonObject
         {
-            ["id"] = ThreadId,
+            ["id"] = threadId,
             ["cwd"] = stored.Owner.Metadata.WorkingDirectory,
             ["history_mode"] = "legacy",
             ["cli_version"] = "0.169.1",

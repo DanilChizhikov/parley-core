@@ -67,6 +67,8 @@ Include `CodexBackend.GovernedCapability` in the immutable session capability sn
 
 On cold resume, core verifies the journal, toolkit definition, protected home, rollout identity, creation metadata and effective tool catalog, then resumes by thread ID. It verifies the returned thread and restrictions before a new prompt. An absent or incompatible snapshot or rollout fails closed. Existing sessions created without the governed capability continue using their legacy settings.
 
+On first startup, `BackendSessionStarted.IsPending` indicates a candidate thread ID, recorded as `backend_session_pending`. Treat it as provisional. After the host callback returns, core rechecks cancellation and lease ownership, then records `backend_session_started` before dispatching the first prompt. If a turn ends before that commit and the candidate has no rollout, the next turn without an explicit backend session ID may prepare a fresh ID and record its own pending event. A caller-supplied ID must match a committed thread. After the commit, any uncertainty about dispatch requires a valid rollout to resume.
+
 Run the contract against a local Codex CLI 0.169.1 with a loopback Responses fixture. It exercises two independent app-server processes and does not require model credentials.
 
 ```sh

@@ -94,6 +94,20 @@ namespace Parley.Core
             }
         }
 
+        internal async ValueTask CommitBackendSessionAsync(BackendSessionStarted started, CancellationToken cancellationToken)
+        {
+            await _eventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureActive();
+                await _publication.Journal!.CommitBackendSessionAsync(started, TurnId).ConfigureAwait(false);
+            }
+            finally
+            {
+                _eventGate.Release();
+            }
+        }
+
         private void EnsureActive()
         {
             if (_finished)
