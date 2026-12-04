@@ -13,6 +13,8 @@ namespace Parley.Core
 
         public Guid TurnId { get; }
 
+        internal bool IsPersistent => _publication.Journal is not null;
+
         public TurnSink(Guid turnId, TurnPublication publication, CancellationToken turnCancellation)
         {
             TurnId = turnId;
@@ -85,6 +87,20 @@ namespace Parley.Core
             {
                 _finished = true;
                 await _publication.PublishAsync(result).ConfigureAwait(false);
+            }
+            finally
+            {
+                _eventGate.Release();
+            }
+        }
+
+        internal async ValueTask CommitBackendSessionAsync(BackendSessionStarted started, CancellationToken cancellationToken)
+        {
+            await _eventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureActive();
+                await _publication.Journal!.CommitBackendSessionAsync(started, TurnId).ConfigureAwait(false);
             }
             finally
             {

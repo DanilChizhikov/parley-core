@@ -14,6 +14,7 @@ namespace Parley.Core.Claude
         private ClaudeTransport? _transport;
         private SessionContext? _context;
         private PermissionMode _mode;
+        private SessionToolPolicy? _policy;
         private string? _sessionId;
 
         public ClaudeCodeBackend(IProcessRunner processRunner, ClaudeOptions options, ISecretStore? secrets = null)
@@ -26,7 +27,19 @@ namespace Parley.Core.Claude
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var mode = ToNativeMode(request.Mode);
+            var policy = request.ToolPolicy;
+            var mode = policy is null ? ToNativeMode(request.Mode) : "default";
+            if (request.Mode == PermissionMode.FullAuto && _processRunner is not IGovernedClaudeRunner)
+            {
+                throw new AgentBackendException("claude_governed_runtime_unavailable", "Claude requires a governed process runner.");
+            }
+
+            if (policy is not null)
+            {
+                await policy.ValidateTurnAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
             var dispatched = false;
             try
             {
@@ -39,13 +52,14 @@ namespace Parley.Core.Claude
                     _transport = await StartAsync(request, mode, cancellationToken).ConfigureAwait(false);
                     _context = request.Session;
                     _mode = request.Mode;
-                    await InitializeAsync(_transport, cancellationToken).ConfigureAwait(false);
+                    _policy = policy;
+                    await InitializeAsync(_transport, bridge, cancellationToken).ConfigureAwait(false);
                 }
 
                 var transport = _transport!;
                 var user = ClaudeWire.UserMessage(request.Prompt, _sessionId);
-                var policy = new ClaudeTurn.ToolPolicy(request.Mode, _options.ToolBridge);
-                var turn = new ClaudeTurn(transport, sink, policy);
+                var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge);
+                var turn = new ClaudeTurn(transport, sink, toolPolicy);
                 cancellationToken.ThrowIfCancellationRequested();
                 dispatched = true;
                 await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
@@ -82,7 +96,7 @@ namespace Parley.Core.Claude
             _context is { } previous && session.Id == previous.Id && session.WorkingDirectory == previous.WorkingDirectory;
 
         private bool CanReuse(TurnRequest request) =>
-            _transport is not null && request.Mode == _mode && IsSameSession(request.Session) &&
+            _transport is not null && request.Mode == _mode && ReferenceEquals(request.ToolPolicy, _policy) && IsSameSession(request.Session) &&
             (request.Session.BackendSessionId is null || request.Session.BackendSessionId == _sessionId ||
                 request.Session.BackendSessionId == _context?.BackendSessionId);
 
@@ -90,16 +104,19 @@ namespace Parley.Core.Claude
         {
             var profile = _options.Authentication ?? new ClaudeAuthProfile();
             var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
-            var arguments = BuildArguments(mode, auth.Settings);
+            var arguments = BuildArguments(mode, auth.Settings, turn.ToolPolicy);
             var request = new ProcessRequest(_options.Executable, arguments, turn.Session.WorkingDirectory);
             request = request.WithEnvironment(auth.Variables);
-            var running = await _processRunner.StartAsync(request, token).ConfigureAwait(false);
+            var running = turn.Mode == PermissionMode.FullAuto
+                ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
+                : await _processRunner.StartAsync(request, token).ConfigureAwait(false);
             return new ClaudeTransport(running);
         }
 
-        private List<string> BuildArguments(string mode, JObject settings)
+        private List<string> BuildArguments(string mode, JObject settings, SessionToolPolicy? policy)
         {
-            var config = SdkMcpBridge.Configuration(_options.ToolBridge);
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
+            var config = SdkMcpBridge.Configuration(bridge);
             var json = ClaudeWire.Serialize(config);
             var arguments = new List<string>
             {
@@ -110,7 +127,7 @@ namespace Parley.Core.Claude
             };
 
             settings["disableAllHooks"] = true;
-            if (_options.RequestApprovalForTools is { Count: > 0 } tools)
+            if (policy is null && _options.RequestApprovalForTools is { Count: > 0 } tools)
             {
                 var ask = new JArray();
                 for (var i = 0; i < tools.Count; i++)
@@ -126,7 +143,7 @@ namespace Parley.Core.Claude
             AddOption(arguments, "--resume", _sessionId);
             AddOption(arguments, "--model", _options.Model);
             AddOption(arguments, "--effort", _options.Effort);
-            AddOption(arguments, "--tools", _options.ToolNames);
+            AddOption(arguments, "--tools", policy is null ? _options.ToolNames : string.Empty);
             return arguments;
         }
 
@@ -138,7 +155,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task InitializeAsync(ClaudeTransport transport, CancellationToken token)
+        private async Task InitializeAsync(ClaudeTransport transport, SdkMcpBridge.Binding bridge, CancellationToken token)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
@@ -161,7 +178,7 @@ namespace Parley.Core.Claude
 
                             throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
                         case "control_request" when (string?)message["request_id"] is { } controlId:
-                            var bridgeReply = await SdkMcpBridge.InitializeAsync(message, _options.ToolBridge, deadline.Token)
+                            var bridgeReply = await SdkMcpBridge.InitializeAsync(message, bridge, deadline.Token)
                                 .ConfigureAwait(false);
                             var response = bridgeReply ?? ClaudeWire.Error(controlId);
                             await transport.WriteAsync(response, deadline.Token).ConfigureAwait(false);

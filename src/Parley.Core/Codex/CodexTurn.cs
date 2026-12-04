@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -7,9 +8,13 @@ namespace Parley.Core.Codex
 {
     internal sealed class CodexTurn
     {
+        private const string DynamicTool = "item/tool/call";
+        private readonly HashSet<string> _toolCalls = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _toolRequests = new(StringComparer.Ordinal);
         private readonly CodexRpc _rpc;
         private readonly IAgentSink _sink;
         private readonly CodexEventMapper _mapper;
+        private readonly SessionToolPolicy? _policy;
         private readonly CodexPendingApprovals _approvals = new();
         private readonly TaskCompletionSource<Exception> _dispatchFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task _dispatch = Task.CompletedTask;
@@ -18,10 +23,11 @@ namespace Parley.Core.Codex
         private int _startId;
         private string? _failureCode;
 
-        public CodexTurn(CodexRpc rpc, IAgentSink sink)
+        public CodexTurn(CodexRpc rpc, IAgentSink sink, SessionToolPolicy? policy)
         {
             _rpc = rpc;
             _sink = sink;
+            _policy = policy;
             _mapper = new CodexEventMapper(sink);
         }
 
@@ -57,9 +63,9 @@ namespace Parley.Core.Codex
                     var method = (string?)message["method"];
                     var request = CodexRpc.Id(message);
                     var inScope = IsInScope(threadId, method, parameters);
-                    if (request is not null && method is not null && (!CodexApprovals.Supports(method) || !inScope))
+                    if (request is not null && method is not null && (!SupportsRequest(method) || !inScope))
                     {
-                        var code = CodexApprovals.Supports(method) ? -32602 : -32601;
+                        var code = SupportsRequest(method) ? -32602 : -32601;
                         await _rpc.SendErrorAsync(request, code, token).ConfigureAwait(false);
                         continue;
                     }
@@ -76,6 +82,11 @@ namespace Parley.Core.Codex
 
                     if (_terminal is not null)
                     {
+                        if (request is not null)
+                        {
+                            await _rpc.SendErrorAsync(request, -32602, token).ConfigureAwait(false);
+                        }
+
                         continue;
                     }
 
@@ -132,7 +143,7 @@ namespace Parley.Core.Codex
             var messageTurn = (string?)parameters["turnId"] ?? (string?)turn?["id"];
             if (messageTurn is null)
             {
-                return method is not null && !CodexApprovals.Supports(method);
+                return method is not null && !SupportsRequest(method);
             }
 
             if (_turnId is null && method == "turn/started")
@@ -142,6 +153,9 @@ namespace Parley.Core.Codex
 
             return _turnId == messageTurn;
         }
+
+        private bool SupportsRequest(string method) =>
+            CodexApprovals.Supports(method) || (_policy is not null && method == DynamicTool);
 
         private void SetTurnId(JObject? turn)
         {
@@ -186,7 +200,11 @@ namespace Parley.Core.Codex
                 scope.Token.ThrowIfCancellationRequested();
                 if (CodexRpc.Id(dispatch.Message) is null)
                 {
-                    await _mapper.PublishAsync(dispatch.Method, dispatch.Parameters, scope.Token).ConfigureAwait(false);
+                    if (_policy is null || (string?)dispatch.Parameters["item"]?["type"] != "dynamicToolCall")
+                    {
+                        await _mapper.PublishAsync(dispatch.Method, dispatch.Parameters, scope.Token).ConfigureAwait(false);
+                    }
+
                     return;
                 }
 
@@ -210,9 +228,19 @@ namespace Parley.Core.Codex
 
             try
             {
-                var decision = await DecideAsync(dispatch, scope.Mode, token).ConfigureAwait(false);
+                JObject response;
+                if (dispatch.Method == DynamicTool)
+                {
+                    var turn = (scope.Mode, _sink);
+                    response = await DispatchToolAsync(dispatch, turn, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    var decision = await DecideAsync(dispatch, scope.Mode, token).ConfigureAwait(false);
+                    response = CodexApprovals.Response(dispatch.Message, dispatch.Parameters, decision);
+                }
+
                 token.ThrowIfCancellationRequested();
-                var response = CodexApprovals.Response(dispatch.Message, dispatch.Parameters, decision);
                 await _rpc.SendAsync(response, scope.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (dispatch.ApprovalToken.IsCancellationRequested && !scope.Token.IsCancellationRequested)
@@ -220,10 +248,33 @@ namespace Parley.Core.Codex
             }
         }
 
+        private async Task<JObject> DispatchToolAsync(
+            DispatchMessage request, (PermissionMode Mode, IAgentSink Sink) turn, CancellationToken token)
+        {
+            var parameters = request.Parameters;
+            var callId = parameters["callId"]?.Type == JTokenType.String ? (string?)parameters["callId"] : null;
+            var name = parameters["tool"]?.Type == JTokenType.String ? (string?)parameters["tool"] : null;
+            var requestId = CodexRpc.RequestKey(request.Message["id"]!);
+            var valid = _toolRequests.Add(requestId) && !string.IsNullOrWhiteSpace(callId) && _toolCalls.Add(callId!) &&
+                (parameters["namespace"] is null || parameters["namespace"]!.Type == JTokenType.Null) &&
+                name is not null && ToolRegistry.IsToolName(name) && parameters["arguments"] is JObject;
+            var result = new ToolCompleted(callId ?? string.Empty, "Invalid or repeated dynamic tool call.", true);
+            if (valid)
+            {
+                var arguments = parameters["arguments"]!.ToString(Newtonsoft.Json.Formatting.None);
+                var call = new ToolCall(callId!, name!, arguments);
+                result = await _policy!.DispatchAsync(call, turn, token).ConfigureAwait(false);
+            }
+
+            var text = new JObject { ["type"] = "inputText", ["text"] = result.Result };
+            var body = new JObject { ["success"] = !result.IsError, ["contentItems"] = new JArray(text) };
+            return new JObject { ["id"] = request.Message["id"]!.DeepClone(), ["result"] = body };
+        }
+
         private async Task<ApprovalDecision> DecideAsync(DispatchMessage dispatch, PermissionMode mode, CancellationToken token)
         {
             var decision = new ApprovalDecision(false);
-            if (CodexApprovals.CanApprove(dispatch.Method, mode))
+            if (CodexApprovals.CanApprove(dispatch.Method, mode, _policy is not null))
             {
                 var itemId = (string?)dispatch.Parameters["itemId"];
                 var item = _mapper.FindItem(itemId);
@@ -231,6 +282,10 @@ namespace Parley.Core.Codex
                 var approval = _sink.RequestApprovalAsync(call, token).AsTask();
                 await CodexAwait.WithCancellationAsync(approval, token).ConfigureAwait(false);
                 decision = await approval.ConfigureAwait(false);
+                if (_policy is not null && decision.Allowed)
+                {
+                    await _policy.EnsureAvailableAsync(mode, token).ConfigureAwait(false);
+                }
             }
 
             return decision;

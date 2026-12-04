@@ -11,6 +11,7 @@ namespace Parley.Core.Claude
         private readonly ClaudeTransport _transport;
         private readonly IAgentSink _sink;
         private readonly PermissionMode _mode;
+        private readonly SessionToolPolicy? _policy;
         private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
@@ -21,6 +22,7 @@ namespace Parley.Core.Claude
             _transport = transport;
             _sink = sink;
             _mode = policy.Mode;
+            _policy = policy.Bridge.Policy;
             _bridge = new SdkMcpBridge(policy.Bridge, sink, policy.Mode);
             _mapper = new ClaudeStreamMapper(sink);
         }
@@ -84,6 +86,13 @@ namespace Parley.Core.Claude
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
+                    case "can_use_tool" when _policy is not null:
+                        var authorized = _bridge.IsGovernedMcpTool((string?)control.Body["tool_name"]);
+                        var requestInput = control.Body["input"] as JObject ?? new JObject();
+                        var forwarding = new ApprovalDecision(authorized);
+                        var outcome = ClaudeWire.Permission(forwarding, requestInput);
+                        response = ClaudeWire.Reply(control.Id, outcome);
+                        break;
                     case "can_use_tool" when _mode == PermissionMode.Plan:
                         var denial = new JObject
                         {
@@ -152,7 +161,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        internal sealed record ToolPolicy(PermissionMode Mode, IClaudeToolBridge? Bridge);
+        internal sealed record ToolPolicy(PermissionMode Mode, SdkMcpBridge.Binding Bridge);
 
         private sealed record ControlRequest(string Id, JObject Body, Task After);
 

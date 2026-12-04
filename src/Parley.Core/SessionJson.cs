@@ -99,6 +99,7 @@ namespace Parley.Core
             "tool_input" => record.CallId is not null && record.ArgumentsJson is not null,
             "tool_completed" => record.CallId is not null && record.Result is not null && record.IsError.HasValue,
             "backend_session_started" => record.BackendSessionId is not null,
+            "backend_session_pending" => record.BackendSessionId is not null && record.GovernedSnapshot is not null,
             "notice" => record.Code is not null && record.Text is not null,
             "usage" => record.InputTokens.HasValue && record.OutputTokens.HasValue,
             "approval_settled" => record.CallId is not null && IsName<ApprovalOutcome>(record.Status),

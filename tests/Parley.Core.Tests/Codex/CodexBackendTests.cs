@@ -105,6 +105,64 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    public async Task GovernedCodexWithoutRuntimeCapabilityFailsBeforeStarting()
+    {
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        var options = new CodexOptions();
+        var backend = new CodexBackend(process, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex");
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", ToolEffect.Read, PermissionMode.Manual);
+
+        var result = await session.RunTurnAsync(request, CancellationToken.None);
+
+        Assert.AreEqual("codex_governed_runtime_unavailable", result.ErrorCode);
+        Assert.IsNull(process.Request);
+    }
+
+    [TestMethod]
+    public async Task GovernedCodexDeniesPermissionEscalationAndKeepsUserInput()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        var options = new CodexOptions();
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex");
+        var runner = new GovernedCodexReplay(process, stored);
+        var backend = new CodexBackend(runner, options);
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", ToolEffect.Edit, PermissionMode.AcceptEdits);
+        var lines = CodexReplay.Load("turn");
+
+        var running = session.RunTurnAsync(request, token);
+        await runner.OpenAsync(false, token);
+        var start = await ExpectMethodAsync(process, "turn/start", token);
+        Assert.AreEqual("never", start["params"]!["approvalPolicy"]!.GetValue<string>());
+        Assert.AreEqual("readOnly", start["params"]!["sandboxPolicy"]!["type"]!.GetValue<string>());
+
+        process.Send(runner.Line(3));
+        process.Send(runner.Line(4));
+        process.Send("""{"id":"permission","method":"item/permissions/requestApproval","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"permissions","permissions":{"network":{"enabled":true}}}}""".Replace("thread-example", GovernedCodexReplay.ThreadId));
+        var denial = await process.ReceiveAsync(token);
+        Assert.AreEqual("permission", denial["id"]!.GetValue<string>());
+        Assert.AreEqual(0, denial["result"]!["permissions"]!.AsObject().Count);
+        process.Send(lines[13].Replace("thread-example", GovernedCodexReplay.ThreadId));
+        var answer = await process.ReceiveAsync(token);
+        Assert.AreEqual("question-1", answer["id"]!.GetValue<string>());
+        Assert.AreEqual("Blue", answer["result"]!["answers"]!["color"]!["answers"]![0]!.GetValue<string>());
+        process.Send(lines[14].Replace("thread-example", GovernedCodexReplay.ThreadId));
+        process.Send(lines[15].Replace("thread-example", GovernedCodexReplay.ThreadId));
+
+        var result = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        Assert.AreEqual(1, host.Events.OfType<ApprovalRequested>().Count());
+    }
+
+    [TestMethod]
     public async Task ResumeErrorProducesStableCodeAndCleansUp()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

@@ -184,6 +184,78 @@ public sealed class ClaudeCodeTests
         host.Events.OfType<ApprovalRequested>().Should().HaveCount(expectedInvocations * 2);
     }
 
+    [TestMethod]
+    [DataRow(ToolEffect.Read, false)]
+    [DataRow(ToolEffect.Edit, true)]
+    public async Task GovernedMcpDispatchesThroughRegistryAndDeniesNativeTools(ToolEffect effect, bool denied)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        var host = new ReplayHost { Approve = true };
+        var legacy = new ReplayToolBridge();
+        var options = new ClaudeOptions("claude") { ToolBridge = legacy, ToolNames = "Bash" };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", effect, PermissionMode.Plan);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        runner.Request!.Arguments.Should().Contain("--tools=");
+        runner.Process.Permission.Should().Be("deny");
+        runner.Process.McpWasError.Should().Be(denied);
+        legacy.Invocations.Should().Be(0);
+        host.Events.OfType<ApprovalRequested>().Should().BeEmpty();
+        var completed = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).OfType<ToolCompleted>().Single();
+        completed.IsError.Should().Be(denied);
+        if (!denied)
+        {
+            completed.Result.Should().Be("governed-result");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true, true, null)]
+    [DataRow(true, false, "tool_mode_unavailable")]
+    [DataRow(false, true, "claude_governed_runtime_unavailable")]
+    public async Task ClaudeFullAutoRequiresGovernedRuntimeAndWorktree(bool governed, bool worktree, string? errorCode)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var process = new ReplayRunner();
+        process.Process.CheckToolPolicy = true;
+        var runner = new GovernedRunner(process);
+        var host = new ReplayHost { Approve = true };
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(governed ? runner : process, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude", worktree);
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Process, PermissionMode.FullAuto);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(errorCode, result.ErrorCode);
+        Assert.AreEqual(errorCode is null, process.Request is not null);
+        if (errorCode is null)
+        {
+            Assert.AreEqual(TurnStatus.Completed, result.Status);
+            Assert.AreEqual(false, process.Process.McpWasError);
+            Assert.AreEqual("deny", process.Process.Permission);
+            Assert.IsFalse(host.Events.OfType<ApprovalRequested>().Any());
+        }
+    }
+
+    private sealed class GovernedRunner(ReplayRunner process) : IGovernedClaudeRunner
+    {
+        public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("FullAuto must use the governed runtime.");
+
+        public ValueTask<IRunningProcess> StartGovernedAsync(ProcessRequest request, CancellationToken cancellationToken) =>
+            process.StartAsync(request, cancellationToken);
+    }
+
     private sealed class ReplayToolBridge : IClaudeToolBridge
     {
         public IReadOnlyList<ClaudeHostTool> Tools { get; } =

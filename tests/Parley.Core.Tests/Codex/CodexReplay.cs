@@ -47,6 +47,8 @@ internal sealed class CodexReplay : IRunningProcess, IProcessRunner
         return JsonNode.Parse(line)!.AsObject();
     }
 
+    public bool HasPendingRequest() => _clientLines.Reader.TryPeek(out _);
+
     public void Exit(int code)
     {
         _exit.TrySetResult(code);

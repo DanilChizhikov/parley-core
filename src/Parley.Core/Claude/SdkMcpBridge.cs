@@ -8,21 +8,21 @@ namespace Parley.Core.Claude
     internal sealed class SdkMcpBridge
     {
         private const string Server = "parley";
-        private readonly IClaudeToolBridge? _host;
+        private readonly Binding _binding;
         private readonly IAgentSink? _sink;
         private readonly PermissionMode _mode;
 
-        internal SdkMcpBridge(IClaudeToolBridge? host, IAgentSink? sink, PermissionMode mode)
+        internal SdkMcpBridge(Binding binding, IAgentSink? sink, PermissionMode mode)
         {
-            _host = host;
+            _binding = binding;
             _sink = sink;
             _mode = mode;
         }
 
-        internal static JObject Configuration(IClaudeToolBridge? host)
+        internal static JObject Configuration(Binding binding)
         {
             var servers = new JObject();
-            if (host is not null)
+            if (binding.IsConfigured)
             {
                 servers[Server] = new JObject { ["type"] = "sdk", ["name"] = Server };
             }
@@ -30,7 +30,7 @@ namespace Parley.Core.Claude
             return new JObject { ["mcpServers"] = servers };
         }
 
-        internal static async Task<JObject?> InitializeAsync(JObject envelope, IClaudeToolBridge? host, CancellationToken token)
+        internal static async Task<JObject?> InitializeAsync(JObject envelope, Binding binding, CancellationToken token)
         {
             if (envelope["request"] is not JObject request || (string?)request["subtype"] != "mcp_message" ||
                 (string?)envelope["request_id"] is not { } id)
@@ -38,7 +38,7 @@ namespace Parley.Core.Claude
                 return null;
             }
 
-            var bridge = new SdkMcpBridge(host, null, PermissionMode.Plan);
+            var bridge = new SdkMcpBridge(binding, null, PermissionMode.Plan);
             var result = await bridge.HandleAsync(request, token).ConfigureAwait(false);
             return ClaudeWire.Reply(id, result);
         }
@@ -54,7 +54,7 @@ namespace Parley.Core.Claude
             }
 
             response["id"] = id;
-            var method = _host is not null && (string?)request["server_name"] == Server ? (string?)raw?["method"] : null;
+            var method = _binding.IsConfigured && (string?)request["server_name"] == Server ? (string?)raw?["method"] : null;
             switch (method)
             {
                 case "initialize":
@@ -69,7 +69,7 @@ namespace Parley.Core.Claude
                     response["result"] = new JObject();
                     break;
                 case "tools/list":
-                    var tools = DescribeTools(_host!);
+                    var tools = DescribeTools(_binding);
                     response["result"] = new JObject { ["tools"] = tools };
                     break;
                 case "tools/call" when raw is not null && raw["params"] is JObject parameters && _sink is not null:
@@ -83,12 +83,27 @@ namespace Parley.Core.Claude
             return new JObject { ["mcp_response"] = response };
         }
 
-        private static JArray DescribeTools(IClaudeToolBridge host)
+        private static JArray DescribeTools(Binding binding)
         {
             var tools = new JArray();
-            for (var i = 0; i < host.Tools.Count; i++)
+            if (binding.Policy is { } policy)
             {
-                var tool = host.Tools[i];
+                var governed = policy.Registry.Tools;
+                for (var i = 0; i < governed.Count; i++)
+                {
+                    var tool = governed[i];
+                    var schema = ToolJson.ParseObject(tool.ParametersJson);
+                    var definition = new JObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = schema };
+                    tools.Add(definition);
+                }
+
+                return tools;
+            }
+
+            var legacy = binding.Host!.Tools;
+            for (var i = 0; i < legacy.Count; i++)
+            {
+                var tool = legacy[i];
                 var schema = JObject.Parse(tool.InputSchemaJson);
                 var definition = new JObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = schema };
                 tools.Add(definition);
@@ -99,6 +114,11 @@ namespace Parley.Core.Claude
 
         private async Task<JObject> InvokeAsync(JObject parameters, CancellationToken token)
         {
+            if (_binding.Policy is { } policy)
+            {
+                return await InvokeGovernedAsync(parameters, policy, token).ConfigureAwait(false);
+            }
+
             if (_mode == PermissionMode.Plan)
             {
                 return Result("Host tools are disabled in Plan mode.", true);
@@ -128,13 +148,43 @@ namespace Parley.Core.Claude
                 call = call with { ArgumentsJson = approvedJson };
             }
 
-            var result = await _host!.InvokeAsync(call, token).ConfigureAwait(false);
+            var result = await _binding.Host!.InvokeAsync(call, token).ConfigureAwait(false);
             return Result(result, false);
+        }
+
+        private async Task<JObject> InvokeGovernedAsync(JObject parameters, SessionToolPolicy policy, CancellationToken token)
+        {
+            if (parameters["name"]?.Type != JTokenType.String)
+            {
+                return Result("Unknown host tool.", true);
+            }
+
+            var name = (string)parameters["name"]!;
+            var id = Guid.NewGuid().ToString("N");
+            var input = parameters["arguments"];
+            var arguments = input is null ? "{}" : ClaudeWire.Serialize(input);
+            var call = new ToolCall(id, name, arguments);
+            var turn = (Mode: _mode, Sink: _sink!);
+            var completed = await policy.DispatchAsync(call, turn, token).ConfigureAwait(false);
+            return Result(completed.Result, completed.IsError);
+        }
+
+        internal bool IsGovernedMcpTool(string? qualifiedName)
+        {
+            const string prefix = "mcp__" + Server + "__";
+            if (_binding.Policy is not { } policy || qualifiedName is null ||
+                !qualifiedName.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var name = qualifiedName.Substring(prefix.Length);
+            return policy.Registry.TryFind(name, out _);
         }
 
         private bool IsRegistered(string name)
         {
-            var tools = _host!.Tools;
+            var tools = _binding.Host!.Tools;
             for (var i = 0; i < tools.Count; i++)
             {
                 if (tools[i].Name == name)
@@ -144,6 +194,11 @@ namespace Parley.Core.Claude
             }
 
             return false;
+        }
+
+        internal sealed record Binding(IClaudeToolBridge? Host, SessionToolPolicy? Policy)
+        {
+            internal bool IsConfigured => Policy is null ? Host is not null : Policy.Registry.Tools.Count > 0;
         }
 
         private static JObject Result(string text, bool isError)

@@ -1,0 +1,188 @@
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using Newtonsoft.Json;
+
+namespace Parley.Core
+{
+    public sealed class SessionToolPolicy
+    {
+        public const string WorktreeCapability = "worktree";
+
+        private readonly SessionAccess _access;
+        private readonly IBoundedToolExecutor _executor;
+
+        public ToolRegistry Registry { get; }
+
+        public bool UnityGranted { get; init; }
+
+        internal SessionAccess Access => _access;
+
+        public SessionToolPolicy(SessionAccess access, ToolRegistry registry, IBoundedToolExecutor executor)
+        {
+            _access = access ?? throw new ArgumentNullException(nameof(access));
+            Registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _executor = executor ?? throw new ArgumentNullException(nameof(executor));
+        }
+
+        internal bool Owns(SessionAccess? access) => ReferenceEquals(_access, access);
+
+        internal async ValueTask ValidateTurnAsync(TurnRequest request, CancellationToken cancellationToken)
+        {
+            if (request.Session.Id != _access.Metadata.Id ||
+                !string.Equals(request.Session.WorkingDirectory, _access.Metadata.WorkingDirectory, StringComparison.Ordinal))
+            {
+                throw new AgentBackendException("tool_session_mismatch", "The policy belongs to another session or working directory.");
+            }
+
+            try
+            {
+                ToolPathBoundary.CanonicalDirectory(request.Session.WorkingDirectory);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                throw new AgentBackendException("tool_working_directory_invalid", "The tool policy requires a valid working directory without links.");
+            }
+
+            await EnsureAvailableAsync(request.Mode, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask EnsureAvailableAsync(PermissionMode mode, CancellationToken cancellationToken)
+        {
+            await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+            switch (mode)
+            {
+                case PermissionMode.Manual:
+                case PermissionMode.AcceptEdits:
+                case PermissionMode.Plan:
+                    return;
+                case PermissionMode.FullAuto:
+                    if (_executor is IWorktreeToolExecutor worktree && HasWorktreeCapability() &&
+                        await worktree.VerifyWorktreeAsync(_access.Metadata, cancellationToken).ConfigureAwait(false))
+                    {
+                        await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+                        return;
+                    }
+
+                    break;
+            }
+
+            throw new AgentBackendException("tool_mode_unavailable", "This tool permission mode requires a verified worktree runtime.");
+        }
+
+        public async ValueTask<ToolCompleted> DispatchAsync(
+            ToolCall call, (PermissionMode Mode, IAgentSink Sink) turn, CancellationToken cancellationToken)
+        {
+            await EnsureAvailableAsync(turn.Mode, cancellationToken).ConfigureAwait(false);
+            var started = new ToolStarted(call);
+            await turn.Sink.PublishAsync(started, cancellationToken).ConfigureAwait(false);
+            var result = await InvokeAsync(call, turn, cancellationToken).ConfigureAwait(false);
+            await turn.Sink.PublishAsync(result, cancellationToken).ConfigureAwait(false);
+            return result;
+        }
+
+        private async ValueTask<ToolCompleted> InvokeAsync(
+            ToolCall call, (PermissionMode Mode, IAgentSink Sink) turn, CancellationToken cancellationToken)
+        {
+            if (!Registry.TryFind(call.Name, out var tool) || tool is null)
+            {
+                return Failure(call, "Unknown tool.");
+            }
+
+            if ((tool.RequiresUnityGrant && !UnityGranted) ||
+                (turn.Mode == PermissionMode.Plan && (tool.RequiresUnityGrant || tool.Effect is not (ToolEffect.Read or ToolEffect.UserInput))))
+            {
+                return Failure(call, "The session policy denied this tool call.");
+            }
+
+            if (Prepare(tool, call) is null)
+            {
+                return Failure(call, "Invalid tool arguments or paths outside the working directory.");
+            }
+
+            var approved = call;
+            string? approvalMessage = null;
+            if (RequiresApproval(turn.Mode, tool.Effect))
+            {
+                var decision = await turn.Sink.RequestApprovalAsync(call, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!decision.Allowed)
+                {
+                    return Failure(call, "The host denied this tool call.");
+                }
+
+                approvalMessage = decision.Message;
+                approved = call with { ArgumentsJson = decision.UpdatedArgumentsJson ?? call.ArgumentsJson };
+            }
+
+            await EnsureAvailableAsync(turn.Mode, cancellationToken).ConfigureAwait(false);
+            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage);
+            return await ExecuteAsync(execution, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async ValueTask<ToolCompleted> ExecuteAsync(
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message) execution, CancellationToken cancellationToken)
+        {
+            var invocation = Prepare(execution.Tool, execution.Original);
+            if (invocation is not null && execution.Approved.ArgumentsJson != execution.Original.ArgumentsJson)
+            {
+                invocation = Prepare(execution.Tool, execution.Approved);
+            }
+
+            if (invocation is null)
+            {
+                return Failure(execution.Original, "Invalid approved arguments or paths outside the working directory.");
+            }
+
+            invocation = invocation with { ApprovalMessage = execution.Message };
+            await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var result = await _executor.ExecuteAsync(invocation, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return result with { CallId = execution.Original.Id };
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                return Failure(execution.Original, "Tool execution failed.");
+            }
+        }
+
+        private BoundedToolInvocation? Prepare(ToolDefinition tool, ToolCall call)
+        {
+            try
+            {
+                var arguments = ToolJson.ParseObject(call.ArgumentsJson);
+                var session = _access.Metadata.CreateContext();
+                var paths = ToolPathBoundary.Resolve(session.WorkingDirectory, tool.PathArguments, arguments);
+                return _executor.ValidateArguments(call) ? new BoundedToolInvocation(call, session, paths) : null;
+            }
+            catch (Exception exception) when (exception is JsonException or ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
+        private bool HasWorktreeCapability()
+        {
+            var features = _access.Metadata.Capabilities.Features;
+            for (var i = 0; i < features.Count; i++)
+            {
+                if (features[i] == WorktreeCapability)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool RequiresApproval(PermissionMode mode, ToolEffect effect) =>
+            effect == ToolEffect.UserInput || mode == PermissionMode.Manual ||
+            (mode == PermissionMode.AcceptEdits && effect is not (ToolEffect.Read or ToolEffect.Edit));
+
+        private static ToolCompleted Failure(ToolCall call, string message) => new(call.Id, message, true);
+    }
+}

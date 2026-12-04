@@ -43,6 +43,31 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task GovernedNativeAndTextCallsUseTheSameRegistry(bool textTools)
+    {
+        var fixture = textTools ? "fallback.ndjson" : "native.sse";
+        var replay = await ReadReplayAsync(fixture);
+        using var handler = new ReplayHandler(replay, Reply);
+        using var client = new HttpClient(handler);
+        var legacy = new Echo();
+        var options = Options() with { TextToolCalls = textTools };
+        await using var backend = new OpenAiCompatibleBackend(options, client, null, legacy);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("openai");
+        var request = stored.Turn("echo", ToolEffect.Read, PermissionMode.Plan);
+        var sink = new Sink();
+
+        await backend.RunTurnAsync(request, sink, CancellationToken.None);
+
+        Assert.AreEqual(0, legacy.Calls.Count);
+        Assert.AreEqual(0, sink.Approvals.Count);
+        Assert.AreEqual("governed-result", sink.Events.OfType<ToolCompleted>().Single().Result);
+        Assert.AreEqual("echo", sink.Events.OfType<ToolStarted>().Single().Call.Name);
+        StringAssert.Contains(handler.Bodies[1], "governed-result");
+    }
+
+    [TestMethod]
     public async Task TextReplaySeparatesReasoningAndReturnsDeniedToolResult()
     {
         var replay = await ReadReplayAsync("fallback.ndjson");
