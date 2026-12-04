@@ -15,9 +15,9 @@ namespace Parley.Core.Codex
             return method is Command or Change or Permissions or Input;
         }
 
-        public static bool CanApprove(string method, PermissionMode mode)
+        public static bool CanApprove(string method, PermissionMode mode, bool governed)
         {
-            return mode != PermissionMode.Plan || method == Input;
+            return method == Input || (!governed && mode != PermissionMode.Plan);
         }
 
         public static ToolCall ToCall(JObject message, JObject parameters, JObject? item)

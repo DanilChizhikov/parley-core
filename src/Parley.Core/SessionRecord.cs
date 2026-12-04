@@ -44,6 +44,9 @@ namespace Parley.Core
         [JsonProperty("backendSessionId")]
         public string? BackendSessionId { get; init; }
 
+        [JsonProperty("governedSnapshot")]
+        public string? GovernedSnapshot { get; init; }
+
         [JsonProperty("inputTokens")]
         public long? InputTokens { get; init; }
 

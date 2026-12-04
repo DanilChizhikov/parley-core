@@ -1,0 +1,7 @@
+{"id":1,"result":{"userAgent":"codex_vscode/0.169.1 (Replay)","codexHome":"$HOME"}}
+{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}
+{"id":3,"result":{"thread":{"id":"$THREAD","sessionId":"$THREAD","cwd":"$CWD","ephemeral":false,"historyMode":"legacy","cliVersion":"0.169.1","path":"$ROLLOUT","environments":[]},"model":"example-model","cwd":"$CWD","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"readOnly","networkAccess":false}}}
+{"method":"turn/started","params":{"threadId":"$THREAD","turn":{"id":"turn-example","status":"inProgress"}}}
+{"id":4,"result":{"turn":{"id":"turn-example","status":"inProgress"}}}
+{"id":"call-example","method":"item/tool/call","params":{"threadId":"$THREAD","turnId":"turn-example","callId":"call-one","namespace":null,"tool":"test","arguments":{}}}
+{"method":"turn/completed","params":{"threadId":"$THREAD","turn":{"id":"turn-example","status":"completed"}}}

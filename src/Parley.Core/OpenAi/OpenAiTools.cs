@@ -14,10 +14,10 @@ namespace Parley.Core.OpenAi
         private readonly Dictionary<string, OpenAiToolDescriptor> _byName = new(StringComparer.Ordinal);
         private readonly JArray _definitions = new();
 
-        public OpenAiTools(IOpenAiToolExecutor? executor)
+        public OpenAiTools(IOpenAiToolExecutor? executor, SessionToolPolicy? policy)
         {
             _executor = executor;
-            var tools = executor?.Tools;
+            var tools = policy is null ? executor?.Tools : Describe(policy.Registry);
             if (tools is null)
             {
                 return;
@@ -28,7 +28,7 @@ namespace Parley.Core.OpenAi
                 var descriptor = tools[i];
                 var name = descriptor.Name;
                 var parameters = ParseObject(descriptor.ParametersJson);
-                if (!IsToolName(name) || parameters is null || !_byName.TryAdd(name, descriptor))
+                if (!ToolRegistry.IsToolName(name) || parameters is null || !_byName.TryAdd(name, descriptor))
                 {
                     throw new AgentBackendException("openai_tool_config", "The API tool definitions are invalid.");
                 }
@@ -70,6 +70,11 @@ namespace Parley.Core.OpenAi
         public async ValueTask<ToolCompleted> ExecuteAsync(
             ToolCall call, (TurnRequest Request, IAgentSink Sink) context, CancellationToken cancellationToken)
         {
+            if (context.Request.ToolPolicy is { } policy)
+            {
+                return await policy.DispatchAsync(call, (context.Request.Mode, context.Sink), cancellationToken).ConfigureAwait(false);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             var started = new ToolStarted(call);
             await context.Sink.PublishAsync(started, cancellationToken).ConfigureAwait(false);
@@ -129,23 +134,17 @@ namespace Parley.Core.OpenAi
             }
         }
 
-        private static bool IsToolName(string name)
+        private static IReadOnlyList<OpenAiToolDescriptor> Describe(ToolRegistry registry)
         {
-            if (string.IsNullOrEmpty(name) || name.Length > 64)
+            var tools = registry.Tools;
+            var descriptors = new OpenAiToolDescriptor[tools.Count];
+            for (var i = 0; i < tools.Count; i++)
             {
-                return false;
+                var tool = tools[i];
+                descriptors[i] = new OpenAiToolDescriptor(tool.Name, tool.Description, tool.ParametersJson);
             }
 
-            for (var i = 0; i < name.Length; i++)
-            {
-                var character = name[i];
-                if (character is not (>= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' or '-'))
-                {
-                    return false;
-                }
-            }
-
-            return true;
+            return descriptors;
         }
     }
 }

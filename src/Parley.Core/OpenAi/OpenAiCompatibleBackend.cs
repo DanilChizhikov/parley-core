@@ -55,6 +55,11 @@ namespace Parley.Core.OpenAi
                 throw new AgentBackendException("openai_permission_mode", "The requested permission mode is unavailable.");
             }
 
+            if (request.ToolPolicy is { } policy)
+            {
+                await policy.ValidateTurnAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+
             BeginTurn(request.Session.Id);
             try
             {
@@ -65,7 +70,7 @@ namespace Parley.Core.OpenAi
                     return;
                 }
 
-                var tools = new OpenAiTools(_executor);
+                var tools = new OpenAiTools(_executor, request.ToolPolicy);
                 var turn = (Request: request, Sink: sink, Tools: tools, Secret: secret);
                 await RunRoundsAsync(turn, cancellationToken).ConfigureAwait(false);
             }
@@ -165,7 +170,9 @@ namespace Parley.Core.OpenAi
                     : _options.SystemPrompt;
                 if (turn.Request.Mode == PermissionMode.Plan)
                 {
-                    system += "\n\nPlan mode is active. Provide a plan without calling tools.";
+                    system += turn.Request.ToolPolicy is null
+                        ? "\n\nPlan mode is active. Provide a plan without calling tools."
+                        : "\n\nPlan mode is active. Use only read or user input tools.";
                 }
 
                 var definitions = _options.TextToolCalls ? null : turn.Tools.Definitions;
@@ -337,7 +344,10 @@ namespace Parley.Core.OpenAi
                         .ConfigureAwait(false);
                     AddResult((group, textResponses), (call, result.Result, processed < round.NativeCallCount));
                     processed++;
-                    await context.Sink.PublishAsync(result, cancellationToken).ConfigureAwait(false);
+                    if (context.Request.ToolPolicy is null)
+                    {
+                        await context.Sink.PublishAsync(result, cancellationToken).ConfigureAwait(false);
+                    }
                 }
             }
             finally

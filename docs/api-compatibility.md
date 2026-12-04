@@ -35,3 +35,42 @@ Run the included reference backend with `dotnet run --project src/Parley.Console
 `Parley.Core.Claude.ClaudeCodeBackend` implements `IAgentBackend` with an injected `IProcessRunner`, `ClaudeOptions` and optional `ISecretStore`. It reuses a native process for sequential turns with the same session, working directory and permission mode. Supply `SessionContext.BackendSessionId` to resume a native conversation. A failed native turn is reported to the host and is safe to retry only when the caller can establish that the earlier turn had no side effects.
 
 `ClaudeAuthProfile` describes credential references and provider configuration. `ClaudeAuthCommands` provides status and delegates interactive authentication to `IClaudeInteractiveHost`. `IClaudeToolBridge` optionally supplies host tools over the native SDK MCP protocol. Host tools require an approval before invocation. Existing C01 signatures are unchanged.
+
+## Tool policy
+
+Create a `ToolRegistry` from `IToolProvider` definitions, build a `SessionToolPolicy` with the owning `SessionAccess` and a trusted `IBoundedToolExecutor`, and set `TurnRequest.ToolPolicy`. Use that same access to bind the `AgentSession` journal. The registry snapshots tool definitions and rejects duplicate names. The dispatcher publishes tool start and completion events and uses the existing approval protocol.
+
+| Mode | Tool policy |
+| --- | --- |
+| Manual | Ask for each registered tool call. |
+| Accept Edits | Allow registered reads and edits. Ask for process, opaque and user input calls. |
+| Plan | Allow registered reads and ask for user input. Deny other calls. |
+| Full-auto | Require the session's worktree capability and verification by an `IWorktreeToolExecutor`. Ask for user input. |
+
+Unity tools require an explicit session grant and are unavailable in Plan. A host approval cannot grant Unity access or override the working directory. Policy checks each declared path field, including every element of a path array, before asking and again before dispatch. Path fields are working-directory-relative strings or arrays of those strings. The dispatcher rejects linked entries, linked working-directory ancestors, and paths into `.git` or `.parley`. It canonicalizes the macOS system aliases `/tmp`, `/var` and `/etc` before checking the working directory. Executors must implement validation as a side-effect-free operation and account for every affected path. They must independently enforce the root at the point of access using a bounded filesystem or sandbox, including concurrent filesystem changes. The path checks alone provide no operating-system sandbox. Opaque tools and processes require a runtime that can constrain their effects without inferring them from command text.
+
+The dispatcher checks current lease ownership immediately before handing off a tool. An in-flight effect cooperates with cancellation, and a takeover can supersede an admitted operation while it is still finishing. Providers and executors are trusted host integration code. The approval response supplies a decision and optional replacement arguments. It has no authority to change tool metadata or the runtime boundary.
+
+| Backend | Governed Manual, Accept Edits and Plan | Governed Full-auto |
+| --- | --- | --- |
+| Claude Code | The SDK MCP bridge uses the registry and disables built-in tools. | Requires an `IGovernedClaudeRunner` and a verified worktree. |
+| Codex | Codex CLI 0.169.1 with an `IGovernedCodexRunner` and a leased persistent session. | Requires the same runtime and a verified worktree. |
+| OpenAI-compatible | Structured and text tool calls share the dispatcher. | Unavailable because the adapter has no worktree capability. |
+
+The trusted runners must prevent side effects through native tools, configuration, hooks, external MCP and plugins. The standard console process runner exposes only legacy execution. Codex sets read-only, network-off tool permissions and denies native command, edit and permission escalation requests. Native user input continues through the host approval protocol.
+
+### Governed Codex persistence
+
+Include `CodexBackend.GovernedCapability` in the immutable session capability snapshot at creation. Always supply the matching registry, grant and policy when opening that session. A governed turn commits the versioned tool catalog and thread identity to the session journal before sending the first prompt. The Codex thread uses legacy history with durable rollouts.
+
+`IGovernedCodexRunner.GetProtectedHomeAsync` returns an existing absolute state directory dedicated to that Parley session. The runner supplies the same directory across processes, host restarts and credential rotation. Keep it outside paths writable by project or model tools and exclude config, rollouts and authentication state from untrusted or concurrent mutation. The runner launches the pinned executable with this home and isolates its configuration and environment. An operator account may use an explicitly provisioned protected home. In API-key mode, Codex uses ephemeral login and disposes the separate credential home without deleting the governed history. Do not copy credentials between these homes.
+
+On cold resume, core verifies the journal, toolkit definition, protected home, rollout identity, creation metadata and effective tool catalog, then resumes by thread ID. It verifies the returned thread and restrictions before a new prompt. An absent or incompatible snapshot or rollout fails closed. Existing sessions created without the governed capability continue using their legacy settings.
+
+Run the contract against a local Codex CLI 0.169.1 with a loopback Responses fixture. It exercises two independent app-server processes and does not require model credentials.
+
+```sh
+PARLEY_CODEX_CONTRACT_EXECUTABLE="$(command -v codex)" dotnet test Parley.slnx --configuration Release --no-build --filter TestCategory=CodexGovernedContract
+```
+
+Turns created without `ToolPolicy` use the compatibility paths for legacy tool executors and native backend permissions. These paths use the backend's existing approval and sandbox controls, without the common registry, Unity grant or lease-bound tool dispatch.

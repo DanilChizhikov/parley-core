@@ -38,6 +38,11 @@ namespace Parley.Core
                 ThrowIfDisposing();
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
                 var access = (_binding?.Store as BoundSessionStore)?.Access;
+                if (request.ToolPolicy is { } policy && !policy.Owns(access))
+                {
+                    throw new SessionOwnershipException();
+                }
+
                 if (access is not null)
                 {
                     await access.EnsureWritableAsync(lifetime.Token).ConfigureAwait(false);
@@ -63,7 +68,9 @@ namespace Parley.Core
                     await access.EnsureWritableAsync().ConfigureAwait(false);
                 }
 
-                var result = await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
+                var result = _binding is not null && request.ToolPolicy is null && Codex.CodexGovernance.IsMarked(_binding.Metadata)
+                    ? new TurnFinished(turnId, TurnStatus.Failed, "codex_governed_policy_required")
+                    : await RunBackendAsync(request, sink, lifetime.Token).ConfigureAwait(false);
                 await sink.FinishAsync(result).ConfigureAwait(false);
                 return result;
             }

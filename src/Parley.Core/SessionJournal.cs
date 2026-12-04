@@ -99,7 +99,11 @@ namespace Parley.Core
                 BackendEventReceived { Event: ToolCompleted value } =>
                     new SessionRecord("tool_completed", turn) { CallId = value.CallId, Result = value.Result, IsError = value.IsError },
                 BackendEventReceived { Event: BackendSessionStarted value } =>
-                    new SessionRecord("backend_session_started", turn) { BackendSessionId = value.BackendSessionId },
+                    new SessionRecord("backend_session_started", turn)
+                    {
+                        BackendSessionId = value.BackendSessionId,
+                        GovernedSnapshot = value.GovernedSnapshot
+                    },
                 BackendEventReceived { Event: BackendNotice value } =>
                     new SessionRecord("notice", turn) { Code = value.Code, Text = value.Message },
                 BackendEventReceived { Event: UsageReported value } =>

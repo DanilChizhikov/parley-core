@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -7,6 +8,8 @@ namespace Parley.Core.Codex
 {
     public sealed class CodexBackend : IAgentBackend
     {
+        public const string GovernedCapability = CodexGovernance.Capability;
+
         private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(30);
         private readonly CodexOptions _options;
         private readonly CodexProcess _process;
@@ -26,7 +29,9 @@ namespace Parley.Core.Codex
                 throw new ObjectDisposedException(nameof(CodexBackend));
             }
 
-            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan))
+            var policy = request.ToolPolicy;
+            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan) &&
+                (request.Mode != PermissionMode.FullAuto || policy is null))
             {
                 throw new AgentBackendException("codex_permission_mode_unsupported", "Codex cannot use this permission mode.");
             }
@@ -34,10 +39,12 @@ namespace Parley.Core.Codex
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             startup.CancelAfter(StartupTimeout);
             var startupScope = new StartupScope(startup.Token, cancellationToken);
-            var rpc = await OpenAsync(request.Session.WorkingDirectory, startupScope).ConfigureAwait(false);
+            var governance = policy is null ? null : await GovernAsync(request, (sink, startupScope)).ConfigureAwait(false);
+            var process = (request.Session.WorkingDirectory, governance?.Home);
+            var rpc = await OpenAsync(process, startupScope).ConfigureAwait(false);
             await using (rpc.ConfigureAwait(false))
             {
-                var response = await PrepareThreadAsync(rpc, request, startupScope).ConfigureAwait(false);
+                var response = await PrepareThreadAsync(rpc, (request, governance), startupScope).ConfigureAwait(false);
                 var thread = response["thread"] as JObject;
                 var threadId = (string?)thread?["id"];
                 if (string.IsNullOrWhiteSpace(threadId))
@@ -45,13 +52,34 @@ namespace Parley.Core.Codex
                     throw new AgentBackendException("codex_protocol_error", "Codex returned an invalid thread identifier.");
                 }
 
+                BackendSessionStarted started;
+                if (governance is null)
+                {
+                    _previous = request.Session with { BackendSessionId = threadId };
+                    started = new BackendSessionStarted(threadId!);
+                }
+                else
+                {
+                    try
+                    {
+                        started = await governance.VerifyThreadAsync(response, startup.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (startupScope.TimedOut)
+                    {
+                        throw StartupTimedOut();
+                    }
+                }
+
                 startup.CancelAfter(Timeout.Infinite);
-                _previous = request.Session with { BackendSessionId = threadId };
-                var started = new BackendSessionStarted(threadId!);
                 await sink.PublishAsync(started, cancellationToken).ConfigureAwait(false);
+                if (policy is not null)
+                {
+                    await policy.EnsureAvailableAsync(request.Mode, cancellationToken).ConfigureAwait(false);
+                }
+
                 var model = _options.Model ?? (string?)response["model"];
                 var parameters = TurnParameters(request, threadId!, model);
-                var turn = new CodexTurn(rpc, sink);
+                var turn = new CodexTurn(rpc, sink, policy);
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -70,11 +98,51 @@ namespace Parley.Core.Codex
             }
         }
 
-        private async Task<CodexRpc> OpenAsync(string directory, StartupScope scope)
+        private async Task<CodexGovernance> GovernAsync(TurnRequest request, (IAgentSink Sink, StartupScope Startup) scope)
+        {
+            var runner = _process.GovernedRunner;
+            if (runner is null)
+            {
+                throw new AgentBackendException("codex_governed_runtime_unavailable", "Codex requires a governed process runner.");
+            }
+
+            if (scope.Sink is not TurnSink { IsPersistent: true })
+            {
+                throw new AgentBackendException("codex_governed_session_unavailable", "Codex requires a leased session journal.");
+            }
+
+            try
+            {
+                var token = scope.Startup.Token;
+                await request.ToolPolicy!.ValidateTurnAsync(request, token).ConfigureAwait(false);
+                var governance = await CodexGovernance.OpenAsync(request, runner, token).ConfigureAwait(false);
+                if (_options.ApiKey is { } apiKey)
+                {
+                    var temporaryHome = ToolPathBoundary.CanonicalDirectory(apiKey.Home.DirectoryPath);
+                    if (CodexGovernance.IsWithin(temporaryHome, governance.Home) ||
+                        CodexGovernance.IsWithin(governance.Home, temporaryHome))
+                    {
+                        throw new AgentBackendException("codex_governed_state_invalid", "Codex credentials require a separate temporary home.");
+                    }
+                }
+
+                return governance;
+            }
+            catch (OperationCanceledException) when (scope.Startup.TimedOut)
+            {
+                throw StartupTimedOut();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                throw new AgentBackendException("codex_governed_state_invalid", "Codex could not verify its protected state directory.");
+            }
+        }
+
+        private async Task<CodexRpc> OpenAsync((string Directory, string? ProtectedHome) process, StartupScope scope)
         {
             try
             {
-                return await _process.OpenAsync(directory, scope.Token).ConfigureAwait(false);
+                return await _process.OpenAsync(process, scope.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (scope.TimedOut)
             {
@@ -82,11 +150,11 @@ namespace Parley.Core.Codex
             }
         }
 
-        private async Task<JObject> PrepareThreadAsync(CodexRpc rpc, TurnRequest request, StartupScope scope)
+        private async Task<JObject> PrepareThreadAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, StartupScope scope)
         {
             try
             {
-                return await InitializeAsync(rpc, request, scope.Token).ConfigureAwait(false);
+                return await InitializeAsync(rpc, turn, scope.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (scope.TimedOut)
             {
@@ -94,7 +162,7 @@ namespace Parley.Core.Codex
             }
         }
 
-        private async Task<JObject> InitializeAsync(CodexRpc rpc, TurnRequest request, CancellationToken token)
+        private async Task<JObject> InitializeAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, CancellationToken token)
         {
             var initialize = new JObject
             {
@@ -102,19 +170,22 @@ namespace Parley.Core.Codex
                 ["capabilities"] = new JObject { ["experimentalApi"] = true }
             };
             var initialization = new RpcRequest("initialize", initialize, "codex_initialize_failed");
-            await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
+            var result = await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
+            turn.Governance?.VerifyInitialization(result);
             var initialized = new JObject { ["method"] = "initialized" };
             await rpc.SendAsync(initialized, token).ConfigureAwait(false);
             await CheckAccountAsync(rpc, token).ConfigureAwait(false);
 
-            var threadId = ResumeThread(request.Session);
+            var request = turn.Request;
+            var governed = turn.Governance is not null;
+            var threadId = governed ? turn.Governance!.ThreadId : ResumeThread(request.Session);
             var mode = request.Mode;
             var parameters = new JObject
             {
                 ["cwd"] = request.Session.WorkingDirectory,
-                ["approvalPolicy"] = ApprovalPolicy(mode),
+                ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
-                ["sandbox"] = mode == PermissionMode.AcceptEdits ? "workspace-write" : "read-only"
+                ["sandbox"] = !governed && mode == PermissionMode.AcceptEdits ? "workspace-write" : "read-only"
             };
             if (!string.IsNullOrWhiteSpace(_options.Model))
             {
@@ -125,6 +196,13 @@ namespace Parley.Core.Codex
             {
                 parameters["threadId"] = threadId;
                 parameters["excludeTurns"] = true;
+            }
+            else if (turn.Governance is { } governance)
+            {
+                parameters["ephemeral"] = false;
+                parameters["historyMode"] = "legacy";
+                parameters["environments"] = new JArray();
+                parameters["dynamicTools"] = governance.DynamicTools.DeepClone();
             }
 
             var thread = threadId is null
@@ -181,9 +259,10 @@ namespace Parley.Core.Codex
         private static JObject TurnParameters(TurnRequest request, string threadId, string? model)
         {
             var mode = request.Mode;
+            var governed = request.ToolPolicy is not null;
             var text = new JObject { ["type"] = "text", ["text"] = request.Prompt, ["text_elements"] = new JArray() };
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
-            if (mode == PermissionMode.AcceptEdits)
+            if (!governed && mode == PermissionMode.AcceptEdits)
             {
                 sandbox["type"] = "workspaceWrite";
                 sandbox["writableRoots"] = new JArray();
@@ -195,10 +274,15 @@ namespace Parley.Core.Codex
             {
                 ["threadId"] = threadId,
                 ["input"] = new JArray(text),
-                ["approvalPolicy"] = ApprovalPolicy(mode),
+                ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
                 ["sandboxPolicy"] = sandbox
             };
+            if (governed)
+            {
+                parameters["environments"] = new JArray();
+            }
+
             if (mode == PermissionMode.Plan)
             {
                 if (string.IsNullOrWhiteSpace(model))
@@ -213,9 +297,9 @@ namespace Parley.Core.Codex
             return parameters;
         }
 
-        private static string ApprovalPolicy(PermissionMode mode)
+        private static string ApprovalPolicy(PermissionMode mode, bool governed)
         {
-            return mode == PermissionMode.Plan ? "never" : "on-request";
+            return governed || mode == PermissionMode.Plan ? "never" : "on-request";
         }
 
         private static AgentBackendException StartupTimedOut()

@@ -13,6 +13,8 @@ namespace Parley.Core
 
         public Guid TurnId { get; }
 
+        internal bool IsPersistent => _publication.Journal is not null;
+
         public TurnSink(Guid turnId, TurnPublication publication, CancellationToken turnCancellation)
         {
             TurnId = turnId;
