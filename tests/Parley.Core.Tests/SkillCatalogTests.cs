@@ -10,6 +10,35 @@ namespace Parley.Core.Tests;
 public sealed class SkillCatalogTests
 {
     [TestMethod]
+    public async Task LoadsSkillWithMultilineUnityMetadata()
+    {
+        var project = Path.Combine(Path.GetTempPath(), "project");
+        var local = Path.Combine(project, ".parley", "skills");
+        var paths = new SkillCatalogPaths(project);
+        var files = new MemorySkillFiles();
+        const string document = """
+            ---
+            name: orchestrator
+            allowed_targets: [
+              "reviewer]", # brackets in quoted values are literal
+              worker
+            ]
+            description: Coordinates work
+            ---
+            Review the changes.
+            """;
+        files.Add(local, "orchestrator", document);
+        var loader = new SkillCatalogLoader(files);
+
+        var catalog = await loader.LoadAsync(paths, CancellationToken.None);
+
+        Assert.AreEqual(0, catalog.Diagnostics.Count);
+        var skill = catalog.Skills.Single();
+        Assert.AreEqual("orchestrator", skill.Name);
+        Assert.AreEqual("Coordinates work", skill.Description);
+    }
+
+    [TestMethod]
     public async Task ResolvesScopesByOrdinalNameAndRejectsAllSameScopeDuplicates()
     {
         var project = Path.Combine(Path.GetTempPath(), "project");
