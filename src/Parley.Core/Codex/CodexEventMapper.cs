@@ -12,6 +12,9 @@ namespace Parley.Core.Codex
         private readonly IAgentSink _sink;
         private readonly Dictionary<string, JObject> _items = new();
         private readonly HashSet<string> _textStreams = new();
+
+        internal string? PlanText { get; private set; }
+
         private JToken? _usageTotal;
 
         public CodexEventMapper(IAgentSink sink)
@@ -33,6 +36,7 @@ namespace Parley.Core.Codex
                     (string?)parameters["delta"] is string reasoning ? new ReasoningDelta(reasoning) : null,
                 "item/started" => Start(parameters["item"] as JObject),
                 "item/completed" => Complete(parameters["item"] as JObject),
+                "turn/plan/updated" => PlanUpdated(parameters),
                 "item/commandExecution/outputDelta" or "item/fileChange/outputDelta" => null,
                 "thread/tokenUsage/updated" => Usage(parameters["tokenUsage"] as JObject),
                 "account/rateLimits/updated" => RateLimits(parameters["rateLimits"] as JObject),
@@ -108,9 +112,36 @@ namespace Parley.Core.Codex
             var status = (string?)item["status"];
             var failed = status is "failed" or "declined" || (bool?)item["success"] == false ||
                 ((int?)item["exitCode"] ?? 0) != 0;
+            if (type == "plan" && !failed && item["text"]?.Type == JTokenType.String)
+            {
+                PlanText = (string?)item["text"];
+            }
+
             var result = (string?)item["aggregatedOutput"] ?? (string?)item["text"] ??
                 item["result"]?.ToString(Formatting.None) ?? status ?? string.Empty;
             return new ToolCompleted(id, result, failed);
+        }
+
+        private static CodexPlanUpdated? PlanUpdated(JObject parameters)
+        {
+            if (parameters["plan"] is not JArray plan)
+            {
+                return null;
+            }
+
+            var steps = new List<CodexPlanStep>(plan.Count);
+            for (var i = 0; i < plan.Count; i++)
+            {
+                if (plan[i] is JObject step && step["step"]?.Type == JTokenType.String && step["status"]?.Type == JTokenType.String)
+                {
+                    var value = new CodexPlanStep((string)step["step"]!, (string)step["status"]!);
+                    steps.Add(value);
+                }
+            }
+
+            var explanation = parameters["explanation"]?.Type == JTokenType.String ? (string?)parameters["explanation"] : null;
+            var snapshot = steps.AsReadOnly();
+            return new CodexPlanUpdated(snapshot, explanation);
         }
 
         private UsageReported? Usage(JObject? usage)

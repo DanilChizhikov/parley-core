@@ -1,10 +1,13 @@
 using Parley.Core;
 using Parley.Core.Claude;
+using Parley.Core.Codex;
 
 namespace Parley.ConsoleHost;
 
 internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader? input = null) : ISessionHost
 {
+    internal ConsolePlanReview Plan { get; } = new();
+
     public async ValueTask PublishAsync(SessionEvent message)
     {
         switch (message)
@@ -18,6 +21,9 @@ internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader?
                 break;
             case BackendEventReceived { Event: ToolCompleted result }:
                 await output.WriteLineAsync(result.Result);
+                break;
+            case BackendEventReceived { Event: CodexPlanUpdated plan }:
+                await ConsolePlanReview.PrintStepsAsync(output, plan);
                 break;
             case BackendEventReceived { Event: BackendNotice { Code: ClaudeMissingSession.Code } notice }:
                 await output.WriteLineAsync(notice.Message);
@@ -37,6 +43,17 @@ internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader?
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (request.Call.IsPlanReview)
+        {
+            if (input is null)
+            {
+                return new ApprovalDecision(false);
+            }
+
+            var console = (Output: output, Read: (Func<CancellationToken, ValueTask<string?>>)input.ReadLineAsync);
+            return await Plan.ReviewAsync(request, console, cancellationToken);
+        }
+
         if (input is null)
         {
             return new ApprovalDecision(approve);

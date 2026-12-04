@@ -237,7 +237,7 @@ internal static class ConsoleSessionCommands
         TurnFinished result;
         try
         {
-            result = await session.RunTurnAsync(turnRequest, cancellationToken);
+            result = await host.Plan.RunAsync(session, turnRequest, cancellationToken);
         }
         finally
         {

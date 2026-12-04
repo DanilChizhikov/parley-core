@@ -9,6 +9,7 @@ namespace Parley.Core.Codex
     internal sealed class CodexTurn
     {
         private const string DynamicTool = "item/tool/call";
+        private const string PlanApprovalTool = "ExitPlanMode";
         private readonly HashSet<string> _toolCalls = new(StringComparer.Ordinal);
         private readonly HashSet<string> _toolRequests = new(StringComparer.Ordinal);
         private readonly CodexRpc _rpc;
@@ -116,6 +117,16 @@ namespace Parley.Core.Codex
                 {
                     var code = _failureCode ?? (_terminal == "interrupted" ? "codex_turn_interrupted" : "codex_turn_failed");
                     throw new AgentBackendException(code, "Codex did not complete the turn.");
+                }
+
+                if (mode == PermissionMode.Plan && !string.IsNullOrWhiteSpace(_mapper.PlanText))
+                {
+                    var arguments = new JObject { ["plan"] = _mapper.PlanText };
+                    var json = arguments.ToString(Newtonsoft.Json.Formatting.None);
+                    var id = Guid.NewGuid().ToString("N");
+                    var approval = new ToolCall(id, PlanApprovalTool, json) { IsPlanReview = true };
+                    var pending = _sink.RequestApprovalAsync(approval, token).AsTask();
+                    await CodexAwait.WithCancellationAsync(pending, token).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)

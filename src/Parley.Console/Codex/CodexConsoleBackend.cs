@@ -112,7 +112,7 @@ internal sealed class CodexConsoleBackend(IProcessRunner runner) : IConsoleBacke
         var id = Guid.NewGuid();
         var context = new SessionContext(id, options.Directory, options.Resume);
         var request = new TurnRequest(turn.Prompt, context, options.Mode);
-        return await session.RunTurnAsync(request, token);
+        return await turn.Host.Plan.RunAsync(session, request, token);
     }
 
     private static int ExitCode(TurnFinished result)
