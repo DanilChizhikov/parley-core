@@ -1,4 +1,5 @@
 using Parley.Core;
+using Parley.Core.Claude;
 
 namespace Parley.ConsoleHost;
 
@@ -17,6 +18,9 @@ internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader?
                 break;
             case BackendEventReceived { Event: ToolCompleted result }:
                 await output.WriteLineAsync(result.Result);
+                break;
+            case BackendEventReceived { Event: BackendNotice { Code: ClaudeMissingSession.Code } notice }:
+                await output.WriteLineAsync(notice.Message);
                 break;
             case TurnLivenessChanged changed:
                 await output.WriteLineAsync($"Turn {changed.State}.");

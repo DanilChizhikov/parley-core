@@ -1,4 +1,5 @@
 using Parley.Core;
+using Parley.Core.Claude;
 
 namespace Parley.ConsoleHost;
 
@@ -19,6 +20,9 @@ internal sealed class ConsoleAgentHost(TextWriter output) : ISessionHost
                 break;
             case ApprovalRequested:
                 await output.WriteLineAsync("\nTool approval requested.");
+                break;
+            case BackendEventReceived { Event: BackendNotice { Code: ClaudeMissingSession.Code } notice }:
+                await output.WriteLineAsync(notice.Message);
                 break;
             case TurnFinished finished:
                 await output.WriteLineAsync($"\nTurn {finished.Status} ({finished.ErrorCode ?? "none"}).");

@@ -61,7 +61,7 @@ The dispatcher checks current lease ownership immediately before handing off a t
 | Codex | Codex CLI 0.169.1 with an `IGovernedCodexRunner` and a leased persistent session. | Requires the same runtime and a verified worktree. |
 | OpenAI-compatible | Structured and text tool calls share the dispatcher. | Unavailable because the adapter has no worktree capability. |
 
-The trusted runners must prevent side effects through native tools, configuration, hooks, external MCP and plugins. The standard console process runner exposes only legacy execution. Codex sets read-only, network-off tool permissions and denies native command, edit and permission escalation requests. Native user input continues through the host approval protocol.
+Trusted runners must prevent side effects through native tools, configuration, hooks, external MCP and plugins. The standard Claude runner uses CLI restrictions in Manual, Accept Edits and Plan. These modes use the SDK MCP bridge and the registry when a tool policy is supplied. Process-level isolation for Claude Full-auto requires `IGovernedClaudeRunner`. Governed Codex requires its trusted runtime, sets read-only, network-off tool permissions and denies native command, edit and permission escalation requests. Native user input continues through the host approval protocol.
 
 ### Governed Codex persistence
 
