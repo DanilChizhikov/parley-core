@@ -30,7 +30,7 @@ public sealed class McpStdioTests
             var configuration = CreateConfiguration(script);
             var loaded = await McpTests.LoadAsync(configuration, null, token);
             var secrets = McpTests.SecretStore("unused");
-            using var http = McpTransportFactory.CreateHttpInvoker();
+            using var http = ConsoleMcp.CreateHttpInvoker();
             var processes = new ConsoleProcessRunner();
             var factory = new McpTransportFactory(processes, http);
             var activation = new McpActivation(cwd, secrets, factory);
@@ -90,7 +90,7 @@ public sealed class McpStdioTests
             var configuration = CreateConfiguration(script);
             var loaded = await McpTests.LoadAsync(configuration, null, token);
             var secrets = McpTests.SecretStore("unused");
-            using var http = McpTransportFactory.CreateHttpInvoker();
+            using var http = ConsoleMcp.CreateHttpInvoker();
             var processes = new ConsoleProcessRunner();
             var factory = new McpTransportFactory(processes, http);
             var activation = new McpActivation(cwd, secrets, factory);
@@ -139,7 +139,7 @@ public sealed class McpStdioTests
         var configuration = CreateConfiguration("unused");
         var loaded = await McpTests.LoadAsync(configuration, null, token);
         var secrets = McpTests.SecretStore("unused");
-        using var http = McpTransportFactory.CreateHttpInvoker();
+        using var http = ConsoleMcp.CreateHttpInvoker();
         var factory = new McpTransportFactory(processes, http);
         var activation = new McpActivation("/project", secrets, factory);
 

@@ -19,9 +19,12 @@ namespace Parley.Core
 
         internal SessionAccess Access => _access;
 
+        internal ToolPathBoundary Paths { get; }
+
         public SessionToolPolicy(SessionAccess access, ToolRegistry registry, IBoundedToolExecutor executor)
         {
             _access = access ?? throw new ArgumentNullException(nameof(access));
+            Paths = new ToolPathBoundary(access.FileSystem);
             Registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         }
@@ -38,7 +41,7 @@ namespace Parley.Core
 
             try
             {
-                ToolPathBoundary.CanonicalDirectory(request.Session.WorkingDirectory);
+                Paths.CanonicalDirectory(request.Session.WorkingDirectory);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
@@ -191,7 +194,7 @@ namespace Parley.Core
             {
                 var arguments = ToolJson.ParseObject(call.ArgumentsJson);
                 var session = _access.Metadata.CreateContext();
-                var paths = ToolPathBoundary.Resolve(session.WorkingDirectory, tool.PathArguments, arguments);
+                var paths = Paths.Resolve(session.WorkingDirectory, tool.PathArguments, arguments);
                 return _executor.ValidateArguments(call) ? new BoundedToolInvocation(call, session, paths) : null;
             }
             catch (Exception exception) when (exception is JsonException or ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)

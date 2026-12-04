@@ -20,7 +20,7 @@ internal static class ConsoleSessionCommands
 
             if (args is ["history", var projectRoot, var id] && Guid.TryParse(id, out var sessionId))
             {
-                var store = new FileSessionStore(projectRoot);
+                var store = new FileSessionStore(projectRoot, ConsoleFileSystem.Instance);
                 await store.OpenAsync(sessionId, cancellationToken);
                 await foreach (var entry in store.ReadHistoryAsync(sessionId, cancellationToken: cancellationToken))
                 {
@@ -83,7 +83,7 @@ internal static class ConsoleSessionCommands
 
     private static async Task<int> CreateAsync(CreateRequest request, CancellationToken cancellationToken)
     {
-        var store = new FileSessionStore(request.Root);
+        var store = new FileSessionStore(request.Root, ConsoleFileSystem.Instance);
         var cwd = Path.GetFullPath(request.WorkingDirectory);
         var backend = request.Options.Backend ?? "reference";
         if (backend is not ("reference" or "claude" or "openai" or "codex") || !Directory.Exists(cwd))
@@ -112,7 +112,7 @@ internal static class ConsoleSessionCommands
             return await RunTurnAsync(project, run, cancellationToken);
         }
 
-        using var http = McpTransportFactory.CreateHttpInvoker();
+        using var http = ConsoleMcp.CreateHttpInvoker();
         var mcpRequest = new ConsoleMcpRequest(request.Root, cwd, backend, options);
         McpHub? mcp = null;
         var admission = await project.CreateAsync(CreateWithCatalogAsync, DisposeMcpAsync, cancellationToken);
@@ -141,7 +141,7 @@ internal static class ConsoleSessionCommands
 
     private static Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
     {
-        var store = new FileSessionStore(request.Root);
+        var store = new FileSessionStore(request.Root, ConsoleFileSystem.Instance);
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
         return RunTurnAsync(project, request, cancellationToken);
@@ -197,7 +197,7 @@ internal static class ConsoleSessionCommands
             prompt = ConsoleSkills.PreparePrompt(options, skills, metadata.Capabilities);
         }
 
-        using var http = McpTransportFactory.CreateHttpInvoker();
+        using var http = ConsoleMcp.CreateHttpInvoker();
         var mcpRequest = new ConsoleMcpRequest(request.Root, metadata.WorkingDirectory, metadata.Backend, options);
         await using var resumedMcp = request.Mcp is null
             ? await ConsoleMcp.ActivateAsync(mcpRequest, http, cancellationToken)

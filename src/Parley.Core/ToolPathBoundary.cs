@@ -2,14 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
-using System.Runtime.InteropServices;
 using Newtonsoft.Json.Linq;
 
 namespace Parley.Core
 {
-    internal static class ToolPathBoundary
+    internal sealed class ToolPathBoundary
     {
-        internal static IReadOnlyDictionary<string, IReadOnlyList<string>> Resolve(
+        private readonly IStorageFileSystem _files;
+
+        public ToolPathBoundary(IStorageFileSystem files) => _files = files;
+
+        internal IReadOnlyDictionary<string, IReadOnlyList<string>> Resolve(
             string root, IReadOnlyList<string> pathArguments, JObject arguments)
         {
             var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
@@ -44,12 +47,12 @@ namespace Parley.Core
             return new ReadOnlyDictionary<string, IReadOnlyList<string>>(result);
         }
 
-        internal static bool EndsInSeparator(string path) =>
+        private static bool EndsInSeparator(string path) =>
             path.Length > 0 && (path[path.Length - 1] == Path.DirectorySeparatorChar || path[path.Length - 1] == Path.AltDirectorySeparatorChar);
 
-        internal static string CanonicalDirectory(string directory)
+        internal string CanonicalDirectory(string directory)
         {
-            if (!Path.IsPathRooted(directory))
+            if (!Path.IsPathFullyQualified(directory))
             {
                 throw new ArgumentException("The working directory must be absolute.");
             }
@@ -61,21 +64,8 @@ namespace Parley.Core
                 throw new ArgumentException("The working directory cannot traverse a parent directory.");
             }
 
-            var fullPath = Path.GetFullPath(directory);
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-            {
-                var aliases = new[] { "/tmp", "/var", "/etc" };
-                for (var i = 0; i < aliases.Length; i++)
-                {
-                    var alias = aliases[i];
-                    if (fullPath == alias || fullPath.StartsWith(alias + "/", StringComparison.Ordinal))
-                    {
-                        fullPath = "/private" + fullPath;
-                        break;
-                    }
-                }
-            }
-
+            var absolutePath = _files.GetFullPath(directory);
+            var fullPath = _files.NormalizeSystemAliases(absolutePath);
             var root = Path.GetPathRoot(fullPath)!;
             var segments = fullPath.Substring(root.Length).Split(Path.DirectorySeparatorChar);
             var current = root;
@@ -93,7 +83,14 @@ namespace Parley.Core
             return current;
         }
 
-        private static string ResolvePath(string root, JToken? value)
+        internal bool IsWithin(string path, string root)
+        {
+            var comparison = _files.PathComparison;
+            var prefix = EndsInSeparator(root) ? root : root + Path.DirectorySeparatorChar;
+            return string.Equals(path, root, comparison) || path.StartsWith(prefix, comparison);
+        }
+
+        private string ResolvePath(string root, JToken? value)
         {
             if (value?.Type != JTokenType.String || string.IsNullOrWhiteSpace((string?)value))
             {
@@ -127,11 +124,11 @@ namespace Parley.Core
             return current;
         }
 
-        private static void VerifyEntry(string path, bool isLeaf)
+        private void VerifyEntry(string path, bool isLeaf)
         {
             try
             {
-                var attributes = File.GetAttributes(path);
+                var attributes = _files.GetAttributes(path);
                 if ((attributes & FileAttributes.ReparsePoint) != 0 ||
                     (!isLeaf && (attributes & FileAttributes.Directory) == 0))
                 {

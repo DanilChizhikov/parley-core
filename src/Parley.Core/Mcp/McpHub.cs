@@ -90,7 +90,7 @@ namespace Parley.Core.Mcp
             {
                 timeout.Token.ThrowIfCancellationRequested();
                 var definition = McpServerDefinition.Parse(server.Value);
-                var launch = await definition.ResolveAsync(activation.Secrets, activation.WorkingDirectory, timeout.Token).ConfigureAwait(false);
+                var launch = await definition.ResolveAsync(activation, timeout.Token).ConfigureAwait(false);
                 var transport = await activation.Transports.ConnectAsync(launch, timeout.Token).ConfigureAwait(false);
                 var client = new McpClient(server.Key, transport, launch.Secrets);
                 connection.Client = client;
@@ -196,6 +196,8 @@ namespace Parley.Core.Mcp
     public sealed record McpActivation(string WorkingDirectory, ISecretStore Secrets, IMcpTransportFactory Transports)
     {
         public PermissionMode Mode { get; init; }
+
+        public StringComparer EnvironmentVariableComparer { get; init; } = StringComparer.Ordinal;
 
         public IProgress<McpServerStatus>? Status { get; init; }
     }

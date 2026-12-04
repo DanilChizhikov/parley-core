@@ -17,7 +17,7 @@ public sealed class ToolPolicyTests
     {
         _root = Directory.CreateTempSubdirectory("parley-policy-");
         _working = _root.CreateSubdirectory("project");
-        _storage = new FileSessionStore(_root.FullName);
+        _storage = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
         var locks = new OperatingSystemSessionFileLocks();
         _project = new ProjectSessionStore(_storage, locks);
     }

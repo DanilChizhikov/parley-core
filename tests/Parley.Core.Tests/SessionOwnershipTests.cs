@@ -17,7 +17,7 @@ public sealed class SessionOwnershipTests
     public void Initialize()
     {
         _root = Directory.CreateTempSubdirectory("parley-ownership-");
-        _store = new FileSessionStore(_root.FullName);
+        _store = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
         var locks = new OperatingSystemSessionFileLocks();
         _project = new ProjectSessionStore(_store, locks);
     }
@@ -31,7 +31,7 @@ public sealed class SessionOwnershipTests
         var token = CancellationToken.None;
         var metadata = await CreateSessionAsync();
         var other = await CreateSessionAsync();
-        var secondStorage = new FileSessionStore(_root.FullName);
+        var secondStorage = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
         var secondLocks = new OperatingSystemSessionFileLocks();
         var secondProject = new ProjectSessionStore(secondStorage, secondLocks);
         await using var owner = await _project.AcquireAsync(metadata.Id, token);
@@ -89,7 +89,7 @@ public sealed class SessionOwnershipTests
         var token = timeout.Token;
         var first = await CreateSessionAsync();
         var second = await CreateSessionAsync();
-        var secondStorage = new FileSessionStore(_root.FullName);
+        var secondStorage = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
         var secondLocks = new OperatingSystemSessionFileLocks();
         var secondProject = new ProjectSessionStore(secondStorage, secondLocks);
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -114,7 +114,7 @@ public sealed class SessionOwnershipTests
     {
         var token = CancellationToken.None;
         var root = _root.CreateSubdirectory("other-project");
-        var storage = new FileSessionStore(root.FullName);
+        var storage = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(storage, locks);
         var first = await CreateSessionAsync();
@@ -143,7 +143,7 @@ public sealed class SessionOwnershipTests
             .Returns(call => _store.ReadHistoryAsync(metadata.Id, call.Arg<long>(), call.Arg<CancellationToken>()));
         storage.AppendAsync(metadata.Id, Arg.Any<SessionRecord>(), Arg.Any<CancellationToken>())
             .Returns(call => WaitAndAppendAsync(new AppendRequest(call.Arg<SessionRecord>(), call.Arg<CancellationToken>()), metadata.Id, proceed.Task));
-        var project = new ProjectSessionStore(_root.FullName, storage, locks);
+        var project = new ProjectSessionStore(_root.FullName, storage, locks, ConsoleFileSystem.Instance);
         await using var owner = await project.AcquireAsync(metadata.Id, token);
         var binding = owner.CreateBinding();
         var record = new SessionRecord("text", Guid.NewGuid()) { Text = "before takeover" };
@@ -181,7 +181,7 @@ public sealed class SessionOwnershipTests
         var token = CancellationToken.None;
         var locks = new MemoryLocks();
         var metadata = await CreateSessionAsync();
-        var project = new ProjectSessionStore(_root.FullName, _store, locks);
+        var project = new ProjectSessionStore(_root.FullName, _store, locks, ConsoleFileSystem.Instance);
         var leasePath = Path.Combine(_root.FullName, ".parley", "sessions", metadata.Id.ToString("D"), "lease");
         Directory.CreateDirectory(leasePath);
         Func<Task> blocked = () => project.AcquireAsync(metadata.Id, token).AsTask();

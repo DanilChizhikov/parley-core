@@ -89,7 +89,7 @@ public sealed class ResilientExecutionTests
         var root = Directory.CreateTempSubdirectory("parley-deadline-");
         try
         {
-            var store = new FileSessionStore(root.FullName);
+            var store = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot([], []);
             var create = new SessionCreateRequest(root.FullName, "test", snapshot);
             var metadata = await store.CreateAsync(create, guard.Token);
@@ -136,7 +136,7 @@ public sealed class ResilientExecutionTests
         var root = Directory.CreateTempSubdirectory("parley-takeover-");
         try
         {
-            var store = new FileSessionStore(root.FullName);
+            var store = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot([], []);
             var create = new SessionCreateRequest(root.FullName, "test", snapshot);
             var metadata = await store.CreateAsync(create, guard.Token);
@@ -194,7 +194,7 @@ public sealed class ResilientExecutionTests
         var root = Directory.CreateTempSubdirectory("parley-takeover-deadline-");
         try
         {
-            var store = new FileSessionStore(root.FullName);
+            var store = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot([], []);
             var create = new SessionCreateRequest(root.FullName, "test", snapshot);
             var metadata = await store.CreateAsync(create, guard.Token);
@@ -276,7 +276,7 @@ public sealed class ResilientExecutionTests
         var root = Directory.CreateTempSubdirectory("parley-retry-");
         try
         {
-            var store = new FileSessionStore(root.FullName);
+            var store = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot(["inspect"], []);
             var create = new SessionCreateRequest(root.FullName, "test", snapshot);
             var metadata = await store.CreateAsync(create, guard.Token);

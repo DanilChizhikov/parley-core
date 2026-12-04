@@ -149,9 +149,9 @@ namespace Parley.Core.Codex
                 var governance = await CodexGovernance.OpenAsync(request, runner, token).ConfigureAwait(false);
                 if (_options.ApiKey is { } apiKey)
                 {
-                    var temporaryHome = ToolPathBoundary.CanonicalDirectory(apiKey.Home.DirectoryPath);
-                    if (CodexGovernance.IsWithin(temporaryHome, governance.Home) ||
-                        CodexGovernance.IsWithin(governance.Home, temporaryHome))
+                    var paths = request.ToolPolicy.Paths;
+                    var temporaryHome = paths.CanonicalDirectory(apiKey.Home.DirectoryPath);
+                    if (paths.IsWithin(temporaryHome, governance.Home) || paths.IsWithin(governance.Home, temporaryHome))
                     {
                         throw new AgentBackendException("codex_governed_state_invalid", "Codex credentials require a separate temporary home.");
                     }
@@ -212,7 +212,7 @@ namespace Parley.Core.Codex
             var threadId = governed ? turn.Governance!.ThreadId : ResumeThread(request.Session);
             var mode = request.Mode;
             var directory = governed && _process.GovernedRunner is ILeasedGovernedCodexRunner
-                ? ToolPathBoundary.CanonicalDirectory(request.Session.WorkingDirectory)
+                ? request.ToolPolicy!.Paths.CanonicalDirectory(request.Session.WorkingDirectory)
                 : request.Session.WorkingDirectory;
             var parameters = new JObject
             {

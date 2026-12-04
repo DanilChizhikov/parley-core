@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -74,10 +73,9 @@ namespace Parley.Core.Mcp
             return new McpServerDefinition(null, endpoint, args) { Variables = variables as JObject };
         }
 
-        internal async Task<McpLaunch> ResolveAsync(ISecretStore store, string cwd, CancellationToken token)
+        internal async Task<McpLaunch> ResolveAsync(McpActivation activation, CancellationToken token)
         {
-            var ignoreCase = Endpoint is not null || RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-            var comparer = ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var comparer = Endpoint is null ? activation.EnvironmentVariableComparer : StringComparer.OrdinalIgnoreCase;
             var values = new Dictionary<string, string>(comparer);
             var secrets = new List<string>();
             if (Variables is not null)
@@ -100,7 +98,7 @@ namespace Parley.Core.Mcp
                             throw Invalid();
                         }
 
-                        resolved = await store.GetAsync(key, token).ConfigureAwait(false) ?? string.Empty;
+                        resolved = await activation.Secrets.GetAsync(key, token).ConfigureAwait(false) ?? string.Empty;
                         if (resolved.Length == 0)
                         {
                             throw new AgentBackendException("mcp_secret_unavailable", "An MCP credential is unavailable.");
@@ -141,7 +139,7 @@ namespace Parley.Core.Mcp
             ProcessRequest? process = null;
             if (Command is not null)
             {
-                var request = new ProcessRequest(Command, Arguments, cwd);
+                var request = new ProcessRequest(Command, Arguments, activation.WorkingDirectory);
                 var environment = new Dictionary<string, string?>(comparer);
                 foreach (var entry in values)
                 {

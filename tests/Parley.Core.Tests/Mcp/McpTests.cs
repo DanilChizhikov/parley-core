@@ -57,6 +57,36 @@ public sealed class McpTests
     }
 
     [TestMethod]
+    [DataRow(true, McpServerState.Failed)]
+    [DataRow(false, McpServerState.Ready)]
+    public async Task StdioEnvironmentKeysFollowTheHostComparer(bool ignoreCase, McpServerState expected)
+    {
+        const string project = """
+            {"mcpServers":{"stdio":{"transport":"stdio","command":"fixture","env":{"MODE":"one","mode":"two"}}}}
+            """;
+        var configuration = await LoadAsync(project, null, default);
+        var secrets = SecretStore("unused");
+        var transports = new RecordingFactory();
+        var comparer = ignoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var activation = new McpActivation("/project", secrets, transports) { EnvironmentVariableComparer = comparer };
+
+        await using var hub = await McpHub.ActivateAsync(configuration, activation, default);
+
+        var status = hub.Statuses.Single();
+        Assert.AreEqual(expected, status.State);
+        if (ignoreCase)
+        {
+            Assert.AreEqual("mcp_server_configuration_invalid", status.Code);
+            Assert.AreEqual(0, transports.Launches.Count);
+            return;
+        }
+
+        var process = transports.Launches.Single().Process!;
+        Assert.AreEqual("one", process.Environment["MODE"]);
+        Assert.AreEqual("two", process.Environment["mode"]);
+    }
+
+    [TestMethod]
     public async Task DuplicateNamesAreRejectedAndOneFailedServerDoesNotHideHealthyServers()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -181,7 +211,7 @@ public sealed class McpTests
             var cwd = directory.FullName;
             var activation = new McpActivation(cwd, secrets, transports);
             await using var hub = await McpHub.ActivateAsync(configuration, activation, token);
-            var store = new FileSessionStore(cwd);
+            var store = new FileSessionStore(cwd, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot([], [SessionToolPolicy.WorktreeCapability]);
             var request = new SessionCreateRequest(cwd, "test", snapshot);
             var metadata = await store.CreateAsync(request, token);
@@ -258,7 +288,7 @@ public sealed class McpTests
         var transports = new RecordingFactory();
         var activation = new McpActivation(cwd, secrets, transports);
         await using var hub = await McpHub.ActivateAsync(configuration, activation, token);
-        var store = new FileSessionStore(cwd);
+        var store = new FileSessionStore(cwd, ConsoleFileSystem.Instance);
         var snapshot = new SessionCapabilitySnapshot([], [SessionToolPolicy.WorktreeCapability]);
         var request = new SessionCreateRequest(cwd, "test", snapshot);
         var metadata = await store.CreateAsync(request, token);

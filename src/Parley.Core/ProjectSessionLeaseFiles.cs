@@ -7,6 +7,7 @@ namespace Parley.Core
     internal sealed class ProjectSessionLeaseFiles
     {
         private readonly string _activePath;
+        private readonly IStorageFileSystem _fileSystem;
 
         public string DirectoryPath { get; }
 
@@ -14,8 +15,9 @@ namespace Parley.Core
 
         public string TurnLockPath { get; }
 
-        public ProjectSessionLeaseFiles(string projectRoot)
+        public ProjectSessionLeaseFiles(string projectRoot, IStorageFileSystem fileSystem)
         {
+            _fileSystem = fileSystem;
             DirectoryPath = Path.Combine(projectRoot, ".parley");
             GatePath = Path.Combine(DirectoryPath, "session.lock");
             TurnLockPath = Path.Combine(DirectoryPath, "turn.lock");
@@ -27,7 +29,7 @@ namespace Parley.Core
             string active;
             try
             {
-                active = File.ReadAllText(_activePath);
+                active = _fileSystem.ReadAllText(_activePath);
             }
             catch (FileNotFoundException)
             {
@@ -36,7 +38,7 @@ namespace Parley.Core
 
             var id = ParseId(active);
             var path = LeasePath(id);
-            var generation = File.ReadAllText(path);
+            var generation = _fileSystem.ReadAllText(path);
             return new SessionLeaseInfo(id, ParseId(generation));
         }
 
@@ -52,9 +54,9 @@ namespace Parley.Core
 
         public void Clear(SessionLeaseInfo lease)
         {
-            File.Delete(_activePath);
+            _fileSystem.DeleteFile(_activePath);
             var path = LeasePath(lease.SessionId);
-            File.Delete(path);
+            _fileSystem.DeleteFile(path);
         }
 
         public string OwnerPath(SessionLeaseInfo lease)
@@ -82,31 +84,11 @@ namespace Parley.Core
             return id;
         }
 
-        private static void ReplaceText(string path, Guid value)
+        private void ReplaceText(string path, Guid value)
         {
-            var temporary = path + ".pending";
-            try
-            {
-                var bytes = Encoding.UTF8.GetBytes(value.ToString("D"));
-                using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    stream.Write(bytes, 0, bytes.Length);
-                    stream.Flush(true);
-                }
-
-                if (File.Exists(path))
-                {
-                    File.Replace(temporary, path, null);
-                }
-                else
-                {
-                    File.Move(temporary, path);
-                }
-            }
-            finally
-            {
-                File.Delete(temporary);
-            }
+            var text = value.ToString("D");
+            var bytes = Encoding.UTF8.GetBytes(text);
+            _fileSystem.ReplaceFileAtomically(path, bytes);
         }
     }
 }

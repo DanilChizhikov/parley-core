@@ -13,9 +13,15 @@ internal sealed class ConsoleSkillFiles : ISkillFiles
     private const int DirectoryEntryType = 4;
     private const int SymbolicLinkEntry = 10;
     private static readonly string[] MacSystemAliases = ["/tmp", "/var", "/etc"];
+    private static readonly WindowsConsoleSkillFiles WindowsFiles = new();
 
     public IReadOnlyList<string> ListDirectories(string root)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            return WindowsFiles.ListDirectories(root);
+        }
+
         if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux() && !Directory.Exists(root))
         {
             throw new DirectoryNotFoundException(root);
@@ -66,6 +72,11 @@ internal sealed class ConsoleSkillFiles : ISkillFiles
 
     public ValueTask<Stream> OpenReadAsync(string file, CancellationToken cancellationToken)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            return WindowsFiles.OpenReadAsync(file, cancellationToken);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         var parent = Path.GetDirectoryName(file)!;
         using var directory = OpenDirectory(parent);

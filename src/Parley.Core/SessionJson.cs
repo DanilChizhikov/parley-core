@@ -42,9 +42,9 @@ namespace Parley.Core
             return Serialize(envelope);
         }
 
-        public static SessionMetadata ReadMetadata(byte[] bytes, Guid sessionId)
+        public static SessionMetadata ReadMetadata(ReadOnlyMemory<byte> bytes, Guid sessionId)
         {
-            var value = ReadDocument(bytes);
+            var value = ReadDocument(bytes.Span);
             CheckFieldTypes(value, MetadataFieldType);
             var document = Deserialize<MetadataDocument>(value);
             var configuration = new SessionCreateRequest(
@@ -120,7 +120,7 @@ namespace Parley.Core
             return Utf8.GetBytes(output.ToString() + suffix);
         }
 
-        private static JObject ReadDocument(byte[] bytes)
+        private static JObject ReadDocument(ReadOnlySpan<byte> bytes)
         {
             try
             {

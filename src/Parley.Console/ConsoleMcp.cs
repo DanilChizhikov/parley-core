@@ -24,9 +24,11 @@ internal static class ConsoleMcp
             throw new AgentBackendException("mcp_activation_denied", "The backend or session mode does not allow MCP activation.");
         }
 
+        var files = ConsoleFileSystem.Instance;
+        var boundary = new ToolPathBoundary(files);
         try
         {
-            ToolPathBoundary.CanonicalDirectory(request.WorkingDirectory);
+            boundary.CanonicalDirectory(request.WorkingDirectory);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -37,17 +39,24 @@ internal static class ConsoleMcp
         {
             GlobalConfiguration = options.GlobalMcpConfiguration
         };
-        var files = new ConsoleConfigurationFiles();
         var configuration = await McpConfiguration.LoadAsync(files, paths, token);
         var processes = new ConsoleProcessRunner();
         var secrets = OsSecretStore.Create(processes);
         var transports = new McpTransportFactory(processes, http);
+        var environmentNames = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var activation = new McpActivation(request.WorkingDirectory, secrets, transports)
         {
             Mode = options.Mode,
+            EnvironmentVariableComparer = environmentNames,
             Status = new StatusWriter()
         };
         return await McpHub.ActivateAsync(configuration, activation, token);
+    }
+
+    internal static HttpMessageInvoker CreateHttpInvoker()
+    {
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
+        return new HttpMessageInvoker(handler);
     }
 
     private sealed class StatusWriter : IProgress<McpServerStatus>

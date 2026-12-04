@@ -179,7 +179,7 @@ public sealed class McpConsoleSmokeTests
             var root = directory.FullName;
             var origin = listener.Prefixes.Single();
             await WriteConfigurationAsync(root, origin, token);
-            var store = new FileSessionStore(root);
+            var store = new FileSessionStore(root, ConsoleFileSystem.Instance);
             var capabilities = new SessionCapabilitySnapshot([], []);
             var configuration = new SessionCreateRequest(root, "reference", capabilities);
             var metadata = await store.CreateAsync(configuration, token);

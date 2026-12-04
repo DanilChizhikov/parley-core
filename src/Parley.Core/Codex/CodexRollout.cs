@@ -6,24 +6,34 @@ using Newtonsoft.Json.Linq;
 
 namespace Parley.Core.Codex
 {
-    internal static class CodexRollout
+    internal sealed class CodexRollout
     {
-        public static async Task VerifyAsync(
+        private readonly IStorageFileSystem _files;
+        private readonly ToolPathBoundary _paths;
+
+        public CodexRollout(IStorageFileSystem files, ToolPathBoundary paths)
+        {
+            _files = files;
+            _paths = paths;
+        }
+
+        public async Task VerifyAsync(
             (string Home, string Path, string Id, string Directory) expected,
             JArray declarations,
             CancellationToken token)
         {
             var sessions = Path.Combine(expected.Home, "sessions");
             var parent = Path.GetDirectoryName(expected.Path)!;
-            var canonicalParent = ToolPathBoundary.CanonicalDirectory(parent);
-            if (!CodexGovernance.IsWithin(expected.Path, sessions) || canonicalParent != parent ||
+            var canonicalParent = _paths.CanonicalDirectory(parent);
+            if (!_paths.IsWithin(expected.Path, sessions) || canonicalParent != parent ||
                 !Path.GetFileName(expected.Path).EndsWith("-" + expected.Id + ".jsonl", StringComparison.Ordinal) ||
-                (File.GetAttributes(expected.Path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                (_files.GetAttributes(expected.Path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
             {
                 throw Invalid();
             }
 
-            using var stream = new FileStream(expected.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var request = new FileOpenRequest(expected.Path, FileMode.Open, FileAccess.Read) { Share = FileShare.ReadWrite };
+            using var stream = await _files.OpenAsync(request, token).ConfigureAwait(false);
             using var reader = new StreamReader(stream);
             var first = await ReadAsync(reader, token).ConfigureAwait(false);
             if (first is null)
@@ -34,7 +44,7 @@ namespace Parley.Core.Codex
             var metadata = ToolJson.ParseObject(first);
             var payload = metadata["payload"] as JObject;
             if ((string?)metadata["type"] != "session_meta" || payload is null ||
-                (string?)payload["id"] != expected.Id || !CodexGovernance.SameDirectory(payload["cwd"], expected.Directory) ||
+                (string?)payload["id"] != expected.Id || !CodexGovernance.SameDirectory(_paths, payload["cwd"], expected.Directory) ||
                 (string?)payload["cli_version"] != CodexGovernance.CliVersion ||
                 ((string?)payload["history_mode"] ?? "legacy") != "legacy" ||
                 !Matches(payload["dynamic_tools"], declarations))

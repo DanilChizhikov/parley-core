@@ -12,15 +12,18 @@ namespace Parley.Core
         private readonly ISessionStore _store;
         private readonly ISessionFileLocks _locks;
 
+        internal IStorageFileSystem FileSystem { get; }
+
         public ProjectSessionStore(FileSessionStore store, ISessionFileLocks locks)
-            : this(store.ProjectRoot, store, locks)
+            : this(store.ProjectRoot, store, locks, store.FileSystem)
         {
         }
 
-        public ProjectSessionStore(string projectRoot, ISessionStore store, ISessionFileLocks locks)
+        public ProjectSessionStore(string projectRoot, ISessionStore store, ISessionFileLocks locks, IStorageFileSystem fileSystem)
         {
-            var root = Path.GetFullPath(projectRoot);
-            _files = new ProjectSessionLeaseFiles(root);
+            FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+            var root = fileSystem.GetFullPath(projectRoot);
+            _files = new ProjectSessionLeaseFiles(root, fileSystem);
             _store = store ?? throw new ArgumentNullException(nameof(store));
             _locks = locks ?? throw new ArgumentNullException(nameof(locks));
         }
@@ -28,7 +31,7 @@ namespace Parley.Core
         internal async ValueTask<(SessionAccess? Access, SessionLeaseInfo? Active)> CreateAsync(
             Func<CancellationToken, ValueTask<SessionMetadata>> create, Func<ValueTask> abort, CancellationToken token)
         {
-            Directory.CreateDirectory(_files.DirectoryPath);
+            FileSystem.CreateDirectory(_files.DirectoryPath);
             using (await LockGateAsync(token).ConfigureAwait(false))
             {
                 var active = _files.Read();
@@ -108,7 +111,7 @@ namespace Parley.Core
                     if (gate is not null)
                     {
                         var path = _files.OwnerPath(lease);
-                        File.Delete(path);
+                        FileSystem.DeleteFile(path);
                     }
                 }
             }
@@ -118,7 +121,7 @@ namespace Parley.Core
             Guid sessionId, SessionLeaseInfo? expected, CancellationToken cancellationToken)
         {
             var metadata = await _store.OpenAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            Directory.CreateDirectory(_files.DirectoryPath);
+            FileSystem.CreateDirectory(_files.DirectoryPath);
             using var gate = await LockGateAsync(cancellationToken).ConfigureAwait(false);
             var current = _files.Read();
             if (expected is not null && current != expected)
@@ -152,7 +155,7 @@ namespace Parley.Core
             catch
             {
                 owner.Dispose();
-                File.Delete(path);
+                FileSystem.DeleteFile(path);
                 throw;
             }
         }
@@ -167,7 +170,7 @@ namespace Parley.Core
             }
 
             probe.Dispose();
-            File.Delete(path);
+            FileSystem.DeleteFile(path);
             return false;
         }
 

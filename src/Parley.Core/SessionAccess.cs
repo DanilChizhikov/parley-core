@@ -14,6 +14,8 @@ namespace Parley.Core
         private volatile Task? _disposal;
         private volatile bool _ownershipLost;
 
+        internal IStorageFileSystem FileSystem => _project.FileSystem;
+
         public SessionMetadata Metadata { get; }
 
         public SessionLeaseInfo? ActiveLease { get; }

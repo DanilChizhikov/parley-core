@@ -15,12 +15,6 @@ namespace Parley.Core.Mcp
             _http = http;
         }
 
-        public static HttpMessageInvoker CreateHttpInvoker()
-        {
-            var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false };
-            return new HttpMessageInvoker(handler);
-        }
-
         public async ValueTask<IMcpTransport> ConnectAsync(McpLaunch launch, CancellationToken cancellationToken)
         {
             if (launch.Process is { } request)
