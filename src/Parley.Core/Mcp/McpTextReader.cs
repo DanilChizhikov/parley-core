@@ -19,6 +19,8 @@ namespace Parley.Core.Mcp
             _reader = new StreamReader(stream, Encoding.UTF8);
         }
 
+        public void Dispose() => _reader.Dispose();
+
         internal async Task<string> ReadToEndAsync(CancellationToken token)
         {
             var text = new StringBuilder();
@@ -88,7 +90,5 @@ namespace Parley.Core.Mcp
 
             text.Append(_buffer, offset, count);
         }
-
-        public void Dispose() => _reader.Dispose();
     }
 }
