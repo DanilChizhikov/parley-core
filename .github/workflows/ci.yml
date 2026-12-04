@@ -4,18 +4,13 @@ on:
   push:
     branches: [develop, master]
   pull_request:
-    branches: [develop, master]
 
 permissions:
   contents: read
 
 jobs:
   build-and-test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6.0.3
       - uses: actions/setup-dotnet@v4

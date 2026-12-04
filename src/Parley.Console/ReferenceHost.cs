@@ -2,7 +2,7 @@ using Parley.Core;
 
 namespace Parley.ConsoleHost;
 
-internal sealed class ReferenceHost(TextWriter output, bool approve) : ISessionHost
+internal sealed class ReferenceHost(TextWriter output, bool approve, TextReader? input = null) : ISessionHost
 {
     public async ValueTask PublishAsync(SessionEvent message)
     {
@@ -24,12 +24,18 @@ internal sealed class ReferenceHost(TextWriter output, bool approve) : ISessionH
         }
     }
 
-    public ValueTask<ApprovalDecision> RequestApprovalAsync(
+    public async ValueTask<ApprovalDecision> RequestApprovalAsync(
         ApprovalRequest request,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var decision = new ApprovalDecision(approve);
-        return ValueTask.FromResult(decision);
+        if (input is null)
+        {
+            return new ApprovalDecision(approve);
+        }
+
+        var answer = await input.ReadLineAsync(cancellationToken);
+        var allowed = string.Equals(answer, "y", StringComparison.OrdinalIgnoreCase);
+        return new ApprovalDecision(allowed);
     }
 }

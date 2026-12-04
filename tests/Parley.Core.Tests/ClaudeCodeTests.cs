@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using FluentAssertions;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Newtonsoft.Json.Linq;
+using NSubstitute;
 using Parley.Core.Claude;
 
 namespace Parley.Core.Tests;
@@ -82,6 +83,36 @@ public sealed class ClaudeCodeTests
         result.Status.Should().Be(TurnStatus.Completed);
         runner.Process.Interrupted.Should().BeFalse();
         host.Events.OfType<ApprovalSettled>().Should().ContainSingle(item => item.Outcome == ApprovalOutcome.Cancelled);
+    }
+
+    [TestMethod]
+    public async Task ApprovalJournalFailureStopsClaudeWhileItIsWaitingForTheResponse()
+    {
+        var runner = new ReplayRunner();
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var storage = Substitute.For<ISessionStore>();
+        var snapshot = new SessionCapabilitySnapshot([], []);
+        var configuration = new SessionCreateRequest("/project", "claude", snapshot);
+        var metadata = new SessionMetadata(Guid.NewGuid(), DateTimeOffset.UtcNow, configuration);
+        var failure = new IOException("disk full");
+        var failed = ValueTask.FromException(failure);
+        storage.AppendAsync(metadata.Id, Arg.Is<SessionRecord>(record => record.Kind == "approval_requested"), default)
+            .Returns(failed);
+        var binding = new SessionBinding(storage, metadata);
+        await using var session = new AgentSession(backend, host, binding);
+        var context = metadata.CreateContext();
+        var request = new TurnRequest("hello", context);
+        var timeout = TimeSpan.FromSeconds(10);
+
+        var error = await Assert.ThrowsExactlyAsync<SessionPersistenceException>(
+            () => session.RunTurnAsync(request, default).WaitAsync(timeout));
+
+        Assert.AreSame(failure, error.InnerException);
+        Assert.IsTrue(runner.Process.Disposed);
+        Assert.IsFalse(host.Approval.Task.IsCompleted);
+        Assert.IsFalse(host.Events.OfType<TurnFinished>().Any());
     }
 
     [TestMethod]

@@ -365,6 +365,49 @@ public sealed class OpenAiCompatibleBackendTests
         Assert.AreEqual(0, handler.Bodies.Count);
     }
 
+    [TestMethod]
+    public async Task PersistentTurnDoesNotWriteCredentialOrBackendConfiguration()
+    {
+        var directory = Directory.CreateTempSubdirectory("parley-openai-session-");
+        try
+        {
+            using var handler = new ReplayHandler(Reply);
+            using var client = new HttpClient(handler);
+            var options = Options() with { SecretReference = "test/key" };
+            var secrets = new Secrets();
+            var store = new FileSessionStore(directory.FullName);
+            var snapshot = new SessionCapabilitySnapshot([], []);
+            var configuration = new SessionCreateRequest(directory.FullName, "openai", snapshot);
+            var metadata = await store.CreateAsync(configuration, default);
+            var binding = new SessionBinding(store, metadata);
+            var backend = new OpenAiCompatibleBackend(options, client, secrets);
+            var host = new ApprovingHost();
+            await using var session = new AgentSession(backend, host, binding);
+            var context = metadata.CreateContext();
+            var request = new TurnRequest("hello", context);
+
+            var result = await session.RunTurnAsync(request, default);
+
+            Assert.AreEqual(TurnStatus.Completed, result.Status);
+            Assert.AreEqual("Bearer test-token", handler.Authorization);
+            Assert.AreEqual("test/key", secrets.Lookup);
+            var root = Path.Combine(directory.FullName, ".parley", "sessions");
+            var sessionPath = Path.Combine(root, metadata.Id.ToString("D"));
+            var metadataPath = Path.Combine(sessionPath, "meta.json");
+            var historyPath = Path.Combine(sessionPath, "messages.jsonl");
+            var metaJson = await File.ReadAllTextAsync(metadataPath);
+            var historyJson = await File.ReadAllTextAsync(historyPath);
+            var persisted = metaJson + historyJson;
+            Assert.IsFalse(persisted.Contains("test-token", StringComparison.Ordinal));
+            Assert.IsFalse(persisted.Contains("test/key", StringComparison.Ordinal));
+            Assert.IsFalse(persisted.Contains("example.invalid", StringComparison.Ordinal));
+        }
+        finally
+        {
+            directory.Delete(true);
+        }
+    }
+
     private static OpenAiCompatibleOptions Options()
     {
         var endpoint = new Uri("https://example.invalid/v1/");
