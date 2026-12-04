@@ -5,12 +5,6 @@ using System.Text.RegularExpressions;
 
 namespace Parley.Core.Skills
 {
-    public sealed record SkillDefinition(string Name, string Description, string? ArgumentHint);
-
-    public sealed record SkillDiagnostic(string Code, string Path);
-
-    public sealed record SkillInvocation(string Name, string Arguments = "");
-
     public sealed class SkillCatalog
     {
         private const string FeaturePrefix = "skill:";
@@ -77,6 +71,4 @@ namespace Parley.Core.Skills
         private static string RevisionFeature(LoadedSkill skill) =>
             RevisionPrefix + skill.Markdown.Name + ":" + skill.Revision;
     }
-
-    internal sealed record LoadedSkill(SkillMarkdown Markdown, string Directory, string Revision);
 }

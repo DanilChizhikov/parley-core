@@ -11,6 +11,4 @@ namespace Parley.Core.Skills
 
         ValueTask<Stream> OpenReadAsync(string file, CancellationToken cancellationToken);
     }
-
-    public sealed record SkillCatalogPaths(string ProjectRoot, string? GlobalRoot = null);
 }
