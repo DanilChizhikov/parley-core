@@ -10,6 +10,13 @@ internal sealed class GovernedContainerProcess : IRunningProcess
     private readonly GovernedRuntimeLease _lease;
     private readonly Task _relay;
     private readonly CancellationTokenSource _stop = new();
+
+    public Stream StandardInput => _appServer.StandardInput;
+
+    public Stream StandardOutput => _appServer.StandardOutput;
+
+    public Stream StandardError => _appServer.StandardError;
+
     private int _disposed;
 
     public GovernedContainerProcess(
@@ -22,12 +29,6 @@ internal sealed class GovernedContainerProcess : IRunningProcess
         _lease = runtime.Lease;
         _relay = RelayAsync(runtime.Broker);
     }
-
-    public Stream StandardInput => _appServer.StandardInput;
-
-    public Stream StandardOutput => _appServer.StandardOutput;
-
-    public Stream StandardError => _appServer.StandardError;
 
     public ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken) =>
         _appServer.WaitForExitAsync(cancellationToken);
