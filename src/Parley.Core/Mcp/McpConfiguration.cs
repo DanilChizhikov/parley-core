@@ -11,9 +11,9 @@ namespace Parley.Core.Mcp
 {
     public sealed class McpConfiguration
     {
-        internal IReadOnlyDictionary<string, JToken> Servers { get; }
-
         public IReadOnlyList<string> ServerNames { get; }
+
+        internal IReadOnlyDictionary<string, JToken> Servers { get; }
 
         private McpConfiguration(IReadOnlyDictionary<string, JToken> servers)
         {
@@ -73,10 +73,5 @@ namespace Parley.Core.Mcp
                 throw new AgentBackendException("mcp_configuration_invalid", "An MCP configuration could not be read.");
             }
         }
-    }
-
-    public sealed record McpConfigurationPaths(string ProjectRoot, string BaseDirectory)
-    {
-        public string? GlobalConfiguration { get; init; }
     }
 }
