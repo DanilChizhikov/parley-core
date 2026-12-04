@@ -2,22 +2,33 @@ using Parley.Core;
 
 namespace Parley.ConsoleHost;
 
-internal sealed class GovernedRuntimeLease(
-    GovernedDocker docker, IDisposable handle, (string Name, string Home, string Directory, string Workspace) scope)
+internal sealed class GovernedRuntimeLease
 {
+    private readonly GovernedDocker _docker;
+    private readonly IDisposable _handle;
     private readonly SemaphoreSlim _reaping = new(1);
+    private readonly (string Name, string Home, string Directory, string Workspace) _scope;
+
+    public string Home => _scope.Home;
+
+    public string Directory => _scope.Directory;
+
     private string? _id;
     private string? _image;
 
-    public string Home => scope.Home;
-
-    public string Directory => scope.Directory;
+    public GovernedRuntimeLease(
+        GovernedDocker docker, IDisposable handle, (string Name, string Home, string Directory, string Workspace) scope)
+    {
+        _docker = docker;
+        _handle = handle;
+        _scope = scope;
+    }
 
     public async Task PrepareAsync(CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromMinutes(8));
-        _image = await docker.BuildAsync(scope.Workspace, deadline.Token);
+        _image = await _docker.BuildAsync(_scope.Workspace, deadline.Token);
     }
 
     public async Task<IRunningProcess> StartAsync(GovernedResponsesBroker broker, CancellationToken token)
@@ -26,10 +37,10 @@ internal sealed class GovernedRuntimeLease(
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         var setupToken = deadline.Token;
         var rollouts = Path.Combine(Home, "sessions");
-        var spec = new GovernedContainerSpec(scope.Name, image, Home, rollouts, Directory);
-        var id = await docker.CreateAsync(spec, setupToken);
+        var spec = new GovernedContainerSpec(_scope.Name, image, Home, rollouts, Directory);
+        var id = await _docker.CreateAsync(spec, setupToken);
         _id = id;
-        var channel = docker.Attach(id);
+        var channel = _docker.Attach(id);
         var errorDrain = channel.StandardError.CopyToAsync(Stream.Null);
         try
         {
@@ -41,7 +52,7 @@ internal sealed class GovernedRuntimeLease(
                 throw new IOException("The Codex model channel did not initialize.");
             }
 
-            var appServer = docker.LaunchAppServer(id);
+            var appServer = _docker.LaunchAppServer(id);
             return new GovernedContainerProcess(appServer, (channel, errorDrain), (broker, this));
         }
         catch
@@ -58,7 +69,7 @@ internal sealed class GovernedRuntimeLease(
         await _reaping.WaitAsync();
         try
         {
-            await docker.ReapAsync(scope.Name, _id);
+            await _docker.ReapAsync(_scope.Name, _id);
             _id = null;
         }
         finally
@@ -67,5 +78,5 @@ internal sealed class GovernedRuntimeLease(
         }
     }
 
-    public void Release() => handle.Dispose();
+    public void Release() => _handle.Dispose();
 }
