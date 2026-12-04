@@ -99,6 +99,7 @@ internal static class ConsoleSessionCommands
 
         var skills = await ConsoleSkills.LoadAsync(request.Root, options.GlobalSkillsRoot, cancellationToken);
         var prompt = ConsoleSkills.PreparePrompt(options, skills);
+        await ConsoleProjectGitIgnore.EnsureAsync(request.Root, cancellationToken);
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
         if (!options.EnableMcp)
@@ -139,12 +140,14 @@ internal static class ConsoleSessionCommands
         ValueTask DisposeMcpAsync() => mcp?.DisposeAsync() ?? default;
     }
 
-    private static Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
+    private static async Task<int> ResumeAsync(RunRequest request, CancellationToken cancellationToken)
     {
         var store = new FileSessionStore(request.Root, ConsoleFileSystem.Instance);
+        await store.OpenAsync(request.Id, cancellationToken);
+        await ConsoleProjectGitIgnore.EnsureAsync(request.Root, cancellationToken);
         var locks = new OperatingSystemSessionFileLocks();
         var project = new ProjectSessionStore(store, locks);
-        return RunTurnAsync(project, request, cancellationToken);
+        return await RunTurnAsync(project, request, cancellationToken);
     }
 
     private static async Task<int> RunTurnAsync(ProjectSessionStore project, RunRequest request, CancellationToken cancellationToken)

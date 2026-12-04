@@ -14,7 +14,9 @@ internal sealed class OperatingSystemSessionFileLocks : ISessionFileLocks
     private const int NoSuchFile = 2;
     private const int ExclusiveNonblocking = 2 | 4;
 
-    public IDisposable? TryAcquire(string path)
+    public IDisposable? TryAcquire(string path) => TryAcquireFile(path);
+
+    internal SafeFileHandle? TryAcquireFile(string path)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -41,7 +43,7 @@ internal sealed class OperatingSystemSessionFileLocks : ISessionFileLocks
         throw new PlatformNotSupportedException("Session locking requires Windows, macOS or Linux.");
     }
 
-    private static IDisposable? TryAcquireUnix(string path, int flags, int wouldBlock)
+    private static SafeFileHandle? TryAcquireUnix(string path, int flags, int wouldBlock)
     {
         var openFlags = flags | ReadWrite;
         var descriptor = Open(path, openFlags);
