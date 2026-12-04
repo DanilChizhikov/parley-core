@@ -13,18 +13,18 @@ namespace Parley.Core
         private readonly SessionAccess _access;
         private readonly IBoundedToolExecutor _executor;
 
+        public ToolRegistry Registry { get; }
+
+        public bool UnityGranted { get; init; }
+
+        internal SessionAccess Access => _access;
+
         public SessionToolPolicy(SessionAccess access, ToolRegistry registry, IBoundedToolExecutor executor)
         {
             _access = access ?? throw new ArgumentNullException(nameof(access));
             Registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         }
-
-        public ToolRegistry Registry { get; }
-
-        public bool UnityGranted { get; init; }
-
-        internal SessionAccess Access => _access;
 
         internal bool Owns(SessionAccess? access) => ReferenceEquals(_access, access);
 

@@ -8,6 +8,12 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
     private readonly DirectoryInfo _root;
     private readonly ProjectSessionStore _project;
 
+    internal SessionAccess Owner { get; private set; }
+
+    internal string CodexHome { get; }
+
+    internal FileSessionStore Storage => new(_root.FullName);
+
     private ToolPolicyReplaySession(DirectoryInfo root, ProjectSessionStore project, SessionAccess owner)
     {
         _root = root;
@@ -16,12 +22,6 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
         var home = root.CreateSubdirectory("codex-state").FullName;
         CodexHome = OperatingSystem.IsMacOS() && home.StartsWith("/var/", StringComparison.Ordinal) ? "/private" + home : home;
     }
-
-    internal SessionAccess Owner { get; private set; }
-
-    internal string CodexHome { get; }
-
-    internal FileSessionStore Storage => new(_root.FullName);
 
     internal async Task ReopenAsync()
     {

@@ -13,13 +13,13 @@ namespace Parley.Core.Codex
         private readonly IProcessRunner _runner;
         private readonly CodexOptions _options;
 
+        public IGovernedCodexRunner? GovernedRunner => _runner as IGovernedCodexRunner;
+
         public CodexProcess(IProcessRunner runner, CodexOptions options)
         {
             _runner = runner;
             _options = options;
         }
-
-        public IGovernedCodexRunner? GovernedRunner => _runner as IGovernedCodexRunner;
 
         public async Task<CodexRpc> OpenAsync((string Directory, string? ProtectedHome) scope, CancellationToken token)
         {

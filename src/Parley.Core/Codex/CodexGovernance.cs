@@ -18,6 +18,12 @@ namespace Parley.Core.Codex
         private JObject? _saved;
         private string? _pendingThreadId;
 
+        public string Home { get; }
+
+        public JArray DynamicTools { get; }
+
+        public string? ThreadId => (string?)_saved?["threadId"];
+
         private CodexGovernance(SessionToolPolicy policy, string home)
         {
             _access = policy.Access;
@@ -59,12 +65,6 @@ namespace Parley.Core.Codex
                 ["tools"] = catalog
             };
         }
-
-        public string Home { get; }
-
-        public JArray DynamicTools { get; }
-
-        public string? ThreadId => (string?)_saved?["threadId"];
 
         internal static bool IsMarked(SessionMetadata metadata) =>
             metadata.Capabilities.Features.Contains(Capability, StringComparer.Ordinal);

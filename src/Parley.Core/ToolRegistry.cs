@@ -9,6 +9,8 @@ namespace Parley.Core
     {
         private readonly Dictionary<string, ToolDefinition> _tools = new(StringComparer.Ordinal);
 
+        public IReadOnlyList<ToolDefinition> Tools { get; }
+
         public ToolRegistry(params IToolProvider[] providers)
         {
             for (var i = 0; i < providers.Length; i++)
@@ -27,8 +29,6 @@ namespace Parley.Core
             var registered = _tools.Values.ToArray();
             Tools = Array.AsReadOnly(registered);
         }
-
-        public IReadOnlyList<ToolDefinition> Tools { get; }
 
         internal bool TryFind(string name, out ToolDefinition? tool) => _tools.TryGetValue(name, out tool);
 
