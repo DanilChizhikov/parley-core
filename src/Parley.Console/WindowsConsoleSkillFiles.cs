@@ -327,11 +327,12 @@ internal sealed class WindowsConsoleSkillFiles : ISkillFiles
     [DllImport("ntdll.dll", ExactSpelling = true)]
     private static extern int RtlNtStatusToDosError(int status);
 
-    private enum EntryKind
+    private enum EntryKind : byte
     {
-        Ancestor,
-        Directory,
-        File
+        None = 0,
+        Ancestor = 1,
+        Directory = 2,
+        File = 3,
     }
 
     private readonly record struct RelativeEntry(string Name, IntPtr NativeName, EntryKind Kind);

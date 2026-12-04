@@ -13,12 +13,12 @@ namespace Parley.Core.Mcp
         private readonly Dictionary<string, McpTool> _tools;
         private readonly IReadOnlyList<ServerConnection> _connections;
         private readonly string _workingDirectory;
-        private int _disposed;
-
         public IReadOnlyList<ToolDefinition> Tools { get; }
 
         public IReadOnlyList<McpServerStatus> Statuses =>
             _connections.Select(connection => connection.Status).ToArray();
+
+        private int _disposed;
 
         private McpHub(string workingDirectory, IReadOnlyList<ServerConnection> connections)
         {
@@ -122,14 +122,14 @@ namespace Parley.Core.Mcp
         {
             private readonly string _name;
             private readonly IProgress<McpServerStatus>? _progress;
-            private McpServerStatus _status;
-            private int _disposed;
-
             internal McpClient? Client { get; set; }
 
             internal IReadOnlyList<McpTool> Tools { get; set; } = Array.Empty<McpTool>();
 
             internal McpServerStatus Status => Volatile.Read(ref _status);
+
+            private McpServerStatus _status;
+            private int _disposed;
 
             internal ServerConnection(string name, IProgress<McpServerStatus>? progress)
             {
@@ -191,27 +191,5 @@ namespace Parley.Core.Mcp
                 }
             }
         }
-    }
-
-    public sealed record McpActivation(string WorkingDirectory, ISecretStore Secrets, IMcpTransportFactory Transports)
-    {
-        public PermissionMode Mode { get; init; }
-
-        public StringComparer EnvironmentVariableComparer { get; init; } = StringComparer.Ordinal;
-
-        public IProgress<McpServerStatus>? Status { get; init; }
-    }
-
-    public enum McpServerState
-    {
-        Connecting,
-        Ready,
-        Failed,
-        Closed
-    }
-
-    public sealed record McpServerStatus(string Name, McpServerState State)
-    {
-        public string? Code { get; init; }
     }
 }
