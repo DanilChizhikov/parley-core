@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Parley.ConsoleHost;
 using Parley.Core.OpenAi;
 
 namespace Parley.Core.Tests;
@@ -400,7 +401,7 @@ public sealed class OpenAiCompatibleBackendTests
             using var client = new HttpClient(handler);
             var options = Options() with { SecretReference = "test/key" };
             var secrets = new Secrets();
-            var store = new FileSessionStore(directory.FullName);
+            var store = new FileSessionStore(directory.FullName, ConsoleFileSystem.Instance);
             var snapshot = new SessionCapabilitySnapshot([], []);
             var configuration = new SessionCreateRequest(directory.FullName, "openai", snapshot);
             var metadata = await store.CreateAsync(configuration, default);

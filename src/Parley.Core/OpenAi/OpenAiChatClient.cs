@@ -122,7 +122,11 @@ namespace Parley.Core.OpenAi
                 HttpStatusCode.TooManyRequests => "openai_rate_limited",
                 _ => "openai_http_error"
             };
-            throw new AgentBackendException(code, $"The API returned HTTP {(int)status}.");
+            throw new AgentBackendException(code, $"The API returned HTTP {(int)status}.")
+            {
+                IsTransient = status is HttpStatusCode.RequestTimeout or HttpStatusCode.BadGateway
+                    or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout
+            };
         }
     }
 }

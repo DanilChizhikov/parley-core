@@ -7,15 +7,20 @@ using System.Threading.Tasks;
 
 namespace Parley.Core
 {
-    internal static class JsonlSessionHistory
+    internal sealed class JsonlSessionHistory
     {
         private const byte CommitMarker = 10;
         private const int BufferSize = 8192;
 
-        public static async Task AppendAsync(string path, byte[] record, CancellationToken cancellationToken)
+        private readonly IStorageFileSystem _files;
+
+        public JsonlSessionHistory(IStorageFileSystem files) => _files = files;
+
+        public async Task AppendAsync(string path, byte[] record, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, BufferSize, true);
+            var request = new FileOpenRequest(path, FileMode.Open, FileAccess.ReadWrite);
+            using var stream = await _files.OpenAsync(request, cancellationToken).ConfigureAwait(false);
             var committed = await FindCommittedLengthAsync(stream, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (committed != stream.Length)
@@ -28,11 +33,12 @@ namespace Parley.Core
             await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        public static async IAsyncEnumerable<SessionHistoryEntry> ReadAsync(
+        public async IAsyncEnumerable<SessionHistoryEntry> ReadAsync(
             string path, long position, [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, BufferSize, true);
+            var request = new FileOpenRequest(path, FileMode.Open, FileAccess.Read) { Share = FileShare.ReadWrite };
+            using var stream = await _files.OpenAsync(request, cancellationToken).ConfigureAwait(false);
             var end = stream.Length;
             CheckPosition(stream, position, end);
             using var line = new MemoryStream();
@@ -70,7 +76,7 @@ namespace Parley.Core
             }
         }
 
-        private static void CheckPosition(FileStream stream, long position, long length)
+        private static void CheckPosition(Stream stream, long position, long length)
         {
             if (position < 0 || position > length)
             {
@@ -89,7 +95,7 @@ namespace Parley.Core
             }
         }
 
-        private static async Task<long> FindCommittedLengthAsync(FileStream stream, CancellationToken cancellationToken)
+        private static async Task<long> FindCommittedLengthAsync(Stream stream, CancellationToken cancellationToken)
         {
             var end = stream.Length;
             if (end == 0)

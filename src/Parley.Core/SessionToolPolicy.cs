@@ -19,9 +19,12 @@ namespace Parley.Core
 
         internal SessionAccess Access => _access;
 
+        internal ToolPathBoundary Paths { get; }
+
         public SessionToolPolicy(SessionAccess access, ToolRegistry registry, IBoundedToolExecutor executor)
         {
             _access = access ?? throw new ArgumentNullException(nameof(access));
+            Paths = new ToolPathBoundary(access.FileSystem);
             Registry = registry ?? throw new ArgumentNullException(nameof(registry));
             _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         }
@@ -38,7 +41,7 @@ namespace Parley.Core
 
             try
             {
-                ToolPathBoundary.CanonicalDirectory(request.Session.WorkingDirectory);
+                Paths.CanonicalDirectory(request.Session.WorkingDirectory);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
@@ -116,13 +119,47 @@ namespace Parley.Core
                 approved = call with { ArgumentsJson = decision.UpdatedArgumentsJson ?? call.ArgumentsJson };
             }
 
-            await EnsureAvailableAsync(turn.Mode, cancellationToken).ConfigureAwait(false);
-            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage);
-            return await ExecuteAsync(execution, cancellationToken).ConfigureAwait(false);
+            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage, turn.Mode);
+            var deadline = (turn.Sink as TurnSink)?.ToolDeadline ?? Timeout.InfiniteTimeSpan;
+            if (deadline == Timeout.InfiniteTimeSpan)
+            {
+                return await ExecuteAsync(execution, cancellationToken).ConfigureAwait(false);
+            }
+
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            operation.CancelAfter(deadline);
+            try
+            {
+                return await ExecuteAsync(execution, operation.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (operation.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return Failure(call, "Tool execution timed out.");
+            }
         }
 
         private async ValueTask<ToolCompleted> ExecuteAsync(
-            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message) execution, CancellationToken cancellationToken)
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            CancellationToken cancellationToken)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                await EnsureAvailableAsync(execution.Mode, cancellationToken).ConfigureAwait(false);
+                var retry = execution.Tool.Effect == ToolEffect.Read && attempt + 1 < TransientRetry.MaximumAttempts;
+                try
+                {
+                    return await ExecuteAttemptAsync(execution, retry, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TransientToolException) when (retry && !cancellationToken.IsCancellationRequested)
+                {
+                    await TransientRetry.BackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+
+        private async ValueTask<ToolCompleted> ExecuteAttemptAsync(
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            bool retry, CancellationToken cancellationToken)
         {
             var invocation = Prepare(execution.Tool, execution.Original);
             if (invocation is not null && execution.Approved.ArgumentsJson != execution.Original.ArgumentsJson)
@@ -135,7 +172,7 @@ namespace Parley.Core
                 return Failure(execution.Original, "Invalid approved arguments or paths outside the working directory.");
             }
 
-            invocation = invocation with { ApprovalMessage = execution.Message };
+            invocation = invocation with { ApprovalMessage = execution.Message, Mode = execution.Mode };
             await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -144,7 +181,8 @@ namespace Parley.Core
                 cancellationToken.ThrowIfCancellationRequested();
                 return result with { CallId = execution.Original.Id };
             }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+                (!retry || error is not TransientToolException))
             {
                 return Failure(execution.Original, "Tool execution failed.");
             }
@@ -156,7 +194,7 @@ namespace Parley.Core
             {
                 var arguments = ToolJson.ParseObject(call.ArgumentsJson);
                 var session = _access.Metadata.CreateContext();
-                var paths = ToolPathBoundary.Resolve(session.WorkingDirectory, tool.PathArguments, arguments);
+                var paths = Paths.Resolve(session.WorkingDirectory, tool.PathArguments, arguments);
                 return _executor.ValidateArguments(call) ? new BoundedToolInvocation(call, session, paths) : null;
             }
             catch (Exception exception) when (exception is JsonException or ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException)

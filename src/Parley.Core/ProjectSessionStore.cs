@@ -12,17 +12,53 @@ namespace Parley.Core
         private readonly ISessionStore _store;
         private readonly ISessionFileLocks _locks;
 
+        internal IStorageFileSystem FileSystem { get; }
+
         public ProjectSessionStore(FileSessionStore store, ISessionFileLocks locks)
-            : this(store.ProjectRoot, store, locks)
+            : this(store.ProjectRoot, store, locks, store.FileSystem)
         {
         }
 
-        public ProjectSessionStore(string projectRoot, ISessionStore store, ISessionFileLocks locks)
+        public ProjectSessionStore(string projectRoot, ISessionStore store, ISessionFileLocks locks, IStorageFileSystem fileSystem)
         {
-            var root = Path.GetFullPath(projectRoot);
-            _files = new ProjectSessionLeaseFiles(root);
+            FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+            var root = fileSystem.GetFullPath(projectRoot);
+            _files = new ProjectSessionLeaseFiles(root, fileSystem);
             _store = store ?? throw new ArgumentNullException(nameof(store));
             _locks = locks ?? throw new ArgumentNullException(nameof(locks));
+        }
+
+        internal async ValueTask<(SessionAccess? Access, SessionLeaseInfo? Active)> CreateAsync(
+            Func<CancellationToken, ValueTask<SessionMetadata>> create, Func<ValueTask> abort, CancellationToken token)
+        {
+            FileSystem.CreateDirectory(_files.DirectoryPath);
+            using (await LockGateAsync(token).ConfigureAwait(false))
+            {
+                var active = _files.Read();
+                if (active is not null && IsLive(active))
+                {
+                    return (null, active);
+                }
+            }
+
+            using var turn = await LockTurnAsync(token).ConfigureAwait(false);
+            using var gate = await LockGateAsync(token).ConfigureAwait(false);
+            var current = _files.Read();
+            if (current is not null && IsLive(current))
+            {
+                return (null, current);
+            }
+
+            try
+            {
+                var metadata = await create(token).ConfigureAwait(false);
+                return (Acquire(metadata, current), null);
+            }
+            catch
+            {
+                await abort().ConfigureAwait(false);
+                throw;
+            }
         }
 
         public ValueTask<SessionAccess> AcquireAsync(Guid sessionId, CancellationToken cancellationToken) =>
@@ -37,6 +73,9 @@ namespace Parley.Core
 
             return OpenAsync(expected.SessionId, expected, cancellationToken);
         }
+
+        internal ValueTask<IDisposable> LockTurnAsync(CancellationToken cancellationToken) =>
+            LockAsync(_files.TurnLockPath, cancellationToken);
 
         internal async ValueTask EnsureWritableAsync(SessionAccess access, CancellationToken cancellationToken)
         {
@@ -72,7 +111,7 @@ namespace Parley.Core
                     if (gate is not null)
                     {
                         var path = _files.OwnerPath(lease);
-                        File.Delete(path);
+                        FileSystem.DeleteFile(path);
                     }
                 }
             }
@@ -82,7 +121,7 @@ namespace Parley.Core
             Guid sessionId, SessionLeaseInfo? expected, CancellationToken cancellationToken)
         {
             var metadata = await _store.OpenAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            Directory.CreateDirectory(_files.DirectoryPath);
+            FileSystem.CreateDirectory(_files.DirectoryPath);
             using var gate = await LockGateAsync(cancellationToken).ConfigureAwait(false);
             var current = _files.Read();
             if (expected is not null && current != expected)
@@ -116,7 +155,7 @@ namespace Parley.Core
             catch
             {
                 owner.Dispose();
-                File.Delete(path);
+                FileSystem.DeleteFile(path);
                 throw;
             }
         }
@@ -131,7 +170,7 @@ namespace Parley.Core
             }
 
             probe.Dispose();
-            File.Delete(path);
+            FileSystem.DeleteFile(path);
             return false;
         }
 
@@ -145,12 +184,15 @@ namespace Parley.Core
             }
         }
 
-        private async ValueTask<IDisposable> LockGateAsync(CancellationToken cancellationToken)
+        private ValueTask<IDisposable> LockGateAsync(CancellationToken cancellationToken) =>
+            LockAsync(_files.GatePath, cancellationToken);
+
+        private async ValueTask<IDisposable> LockAsync(string path, CancellationToken cancellationToken)
         {
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var gate = _locks.TryAcquire(_files.GatePath);
+                var gate = _locks.TryAcquire(path);
                 if (gate is not null)
                 {
                     return gate;

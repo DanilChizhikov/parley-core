@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -15,6 +14,7 @@ namespace Parley.Core.Codex
         internal const string CliVersion = "0.169.1";
         private readonly SessionAccess _access;
         private readonly JObject _policy;
+        private readonly ToolPathBoundary _paths;
         private JObject? _saved;
         private string? _pendingThreadId;
 
@@ -27,6 +27,7 @@ namespace Parley.Core.Codex
         private CodexGovernance(SessionToolPolicy policy, string home)
         {
             _access = policy.Access;
+            _paths = policy.Paths;
             Home = home;
             var tools = policy.Registry.Tools.OrderBy(tool => tool.Name, StringComparer.Ordinal).ToArray();
             var catalog = new JArray();
@@ -80,14 +81,15 @@ namespace Parley.Core.Codex
             }
 
             var home = await runner.GetProtectedHomeAsync(metadata, token).ConfigureAwait(false);
-            if (!Path.IsPathRooted(home))
+            if (!Path.IsPathFullyQualified(home))
             {
                 throw Invalid();
             }
 
-            var canonicalHome = ToolPathBoundary.CanonicalDirectory(home);
-            var cwd = ToolPathBoundary.CanonicalDirectory(metadata.WorkingDirectory);
-            if (IsWithin(cwd, canonicalHome) || IsWithin(canonicalHome, cwd))
+            var paths = policy.Paths;
+            var canonicalHome = paths.CanonicalDirectory(home);
+            var cwd = paths.CanonicalDirectory(metadata.WorkingDirectory);
+            if (paths.IsWithin(cwd, canonicalHome) || paths.IsWithin(canonicalHome, cwd))
             {
                 throw Invalid();
             }
@@ -117,7 +119,7 @@ namespace Parley.Core.Codex
             var cwd = (string?)_policy["cwd"];
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
             if (!IsRolloutPath(id, path) ||
-                !SameDirectory(thread?["cwd"], cwd!) || !SameDirectory(response["cwd"], cwd!) ||
+                !SameDirectory(_paths, thread?["cwd"], cwd!) || !SameDirectory(_paths, response["cwd"], cwd!) ||
                 !JToken.DeepEquals(thread?["sessionId"], new JValue(id)) ||
                 !JToken.DeepEquals(thread?["ephemeral"], new JValue(false)) ||
                 !JToken.DeepEquals(thread?["historyMode"], _policy["historyMode"]) ||
@@ -140,7 +142,7 @@ namespace Parley.Core.Codex
 
                 await VerifyRolloutAsync(token).ConfigureAwait(false);
             }
-            else if (id == _pendingThreadId || File.Exists(path))
+            else if (id == _pendingThreadId || RolloutExists(path!))
             {
                 throw Invalid();
             }
@@ -150,9 +152,9 @@ namespace Parley.Core.Codex
         }
 
         private bool IsRolloutPath(string? id, string? path) =>
-            Guid.TryParseExact(id, "D", out _) && path is not null && Path.IsPathRooted(path) &&
-            string.Equals(path, Path.GetFullPath(path), StringComparison.Ordinal) &&
-            IsWithin(path, Path.Combine(Home, "sessions")) &&
+            Guid.TryParseExact(id, "D", out _) && path is not null && Path.IsPathFullyQualified(path) &&
+            string.Equals(path, _access.FileSystem.GetFullPath(path), StringComparison.Ordinal) &&
+            _paths.IsWithin(path, Path.Combine(Home, "sessions")) &&
             Path.GetFileName(path).EndsWith("-" + id + ".jsonl", StringComparison.Ordinal);
 
         private bool ValidEnvironments(JToken? environments, string cwd)
@@ -168,21 +170,21 @@ namespace Parley.Core.Codex
             }
 
             return _saved is not null && list.Count == 1 && list[0] is JObject environment &&
-                (string?)environment["environmentId"] == "local" && SameDirectory(environment["cwd"], cwd) &&
-                environment["runtimeWorkspaceRoots"] is JArray { Count: 1 } roots && SameDirectory(roots[0], cwd);
+                (string?)environment["environmentId"] == "local" && SameDirectory(_paths, environment["cwd"], cwd) &&
+                environment["runtimeWorkspaceRoots"] is JArray { Count: 1 } roots && SameDirectory(_paths, roots[0], cwd);
         }
 
-        internal static bool SameDirectory(JToken? value, string expected)
+        internal static bool SameDirectory(ToolPathBoundary paths, JToken? value, string expected)
         {
-            if (value?.Type != JTokenType.String || !Path.IsPathRooted((string)value!))
+            if (value?.Type != JTokenType.String || !Path.IsPathFullyQualified((string)value!))
             {
                 return false;
             }
 
             try
             {
-                var directory = ToolPathBoundary.CanonicalDirectory((string)value!);
-                var canonicalExpected = ToolPathBoundary.CanonicalDirectory(expected);
+                var directory = paths.CanonicalDirectory((string)value!);
+                var canonicalExpected = paths.CanonicalDirectory(expected);
                 return string.Equals(directory, canonicalExpected, StringComparison.Ordinal);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
@@ -261,7 +263,7 @@ namespace Parley.Core.Codex
             }
             else if (pending is { } candidate)
             {
-                if (File.Exists(candidate.Path))
+                if (RolloutExists(candidate.Path))
                 {
                     throw Invalid();
                 }
@@ -277,7 +279,9 @@ namespace Parley.Core.Codex
             var cwd = (string)_policy["cwd"]!;
             try
             {
-                await CodexRollout.VerifyAsync((Home, path, id, cwd), DynamicTools, token).ConfigureAwait(false);
+                var rollout = new CodexRollout(_access.FileSystem, _paths);
+                var expected = (Home, path, id, cwd);
+                await rollout.VerifyAsync(expected, DynamicTools, token).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or InvalidDataException or JsonException or UnauthorizedAccessException or ArgumentException)
             {
@@ -291,12 +295,21 @@ namespace Parley.Core.Codex
             ["rollout"] = path
         };
 
-        internal static bool IsWithin(string path, string root)
+        private bool RolloutExists(string path)
         {
-            var isCaseInsensitive = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-            var comparison = isCaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var prefix = ToolPathBoundary.EndsInSeparator(root) ? root : root + Path.DirectorySeparatorChar;
-            return string.Equals(path, root, comparison) || path.StartsWith(prefix, comparison);
+            try
+            {
+                _access.FileSystem.GetAttributes(path);
+                return true;
+            }
+            catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return false;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                throw Invalid();
+            }
         }
 
         private static AgentBackendException Invalid() =>

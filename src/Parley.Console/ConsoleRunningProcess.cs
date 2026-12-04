@@ -48,7 +48,18 @@ internal sealed class ConsoleRunningProcess(Process process) : IRunningProcess
 
         try
         {
-            await TerminateAsync(CancellationToken.None);
+            if (!process.HasExited)
+            {
+                try
+                {
+                    await TerminateAsync(CancellationToken.None);
+                }
+                catch
+                {
+                    await process.WaitForExitAsync(CancellationToken.None);
+                    throw;
+                }
+            }
         }
         finally
         {

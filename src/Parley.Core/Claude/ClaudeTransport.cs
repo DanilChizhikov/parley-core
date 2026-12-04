@@ -69,9 +69,10 @@ namespace Parley.Core.Claude
             }
         }
 
-        internal async Task InterruptAsync()
+        internal async Task InterruptAsync(CancellationToken forceStop)
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(forceStop);
+            timeout.CancelAfter(TimeSpan.FromSeconds(1));
             var id = Guid.NewGuid().ToString("N");
             var body = new JObject { ["subtype"] = "interrupt" };
             var request = ClaudeWire.Request(id, body);

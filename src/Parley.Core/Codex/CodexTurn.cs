@@ -75,6 +75,11 @@ namespace Parley.Core.Codex
                         continue;
                     }
 
+                    if (_sink is ITurnControlSignals signals)
+                    {
+                        await signals.ReportHeartbeatAsync(token).ConfigureAwait(false);
+                    }
+
                     if (TrackTerminal(method, parameters))
                     {
                         continue;
@@ -127,7 +132,13 @@ namespace Parley.Core.Codex
             {
                 lifetime.Cancel();
                 _approvals.Dispose();
-                CodexAwait.Observe(_dispatch);
+                try
+                {
+                    await _dispatch.ConfigureAwait(false);
+                }
+                catch when (lifetime.IsCancellationRequested)
+                {
+                }
             }
         }
 
@@ -293,7 +304,9 @@ namespace Parley.Core.Codex
 
         private async Task InterruptAsync(string threadId)
         {
-            using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var forceStop = (_sink as ITurnControlSignals)?.ForceStop ?? CancellationToken.None;
+            using var grace = CancellationTokenSource.CreateLinkedTokenSource(forceStop);
+            grace.CancelAfter(TimeSpan.FromSeconds(2));
             var token = grace.Token;
             try
             {

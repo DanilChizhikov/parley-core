@@ -12,7 +12,7 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
 
     internal string CodexHome { get; }
 
-    internal FileSessionStore Storage => new(_root.FullName);
+    internal FileSessionStore Storage => new(_root.FullName, ConsoleFileSystem.Instance);
 
     private ToolPolicyReplaySession(DirectoryInfo root, ProjectSessionStore project, SessionAccess owner)
     {
@@ -35,7 +35,7 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
         var root = Directory.CreateTempSubdirectory("parley-tool-replay-");
         try
         {
-            var storage = new FileSessionStore(root.FullName);
+            var storage = new FileSessionStore(root.FullName, ConsoleFileSystem.Instance);
             var locks = new OperatingSystemSessionFileLocks();
             var project = new ProjectSessionStore(storage, locks);
             var features = new List<string>();

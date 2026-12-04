@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NSubstitute;
+using Parley.ConsoleHost;
 
 namespace Parley.Core.Tests;
 
@@ -13,7 +14,7 @@ public sealed class SessionStorageTests
     public void CreateDirectory()
     {
         _root = Directory.CreateTempSubdirectory("parley-sessions-");
-        _store = new FileSessionStore(_root.FullName);
+        _store = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
     }
 
     [TestCleanup]
@@ -47,7 +48,7 @@ public sealed class SessionStorageTests
 
         var result = await session.RunTurnAsync(request, default);
 
-        var reopened = new FileSessionStore(_root.FullName);
+        var reopened = new FileSessionStore(_root.FullName, ConsoleFileSystem.Instance);
         var opened = await reopened.OpenAsync(metadata.Id, default);
         var entries = await ReadAsync(reopened, opened.Id);
         var records = entries.Select(entry => entry.Record).ToArray();

@@ -68,7 +68,7 @@ internal sealed class OpenAiConsoleBackend : IConsoleBackend
         return new SessionContext(id, directory);
     }
 
-    private static HttpClient CreateClient()
+    internal static HttpClient CreateClient()
     {
         var handler = new HttpClientHandler { AllowAutoRedirect = false };
         return new HttpClient(handler);
@@ -81,7 +81,7 @@ internal sealed class OpenAiConsoleBackend : IConsoleBackend
         return 2;
     }
 
-    private static Command? Parse(string[] args)
+    internal static Command? Parse(string[] args)
     {
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var textTools = false;
@@ -126,5 +126,5 @@ internal sealed class OpenAiConsoleBackend : IConsoleBackend
         return new Command(options, prompt);
     }
 
-    private sealed record Command(OpenAiCompatibleOptions Options, string? Prompt);
+    internal sealed record Command(OpenAiCompatibleOptions Options, string? Prompt);
 }

@@ -1,25 +1,36 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Parley.Core
 {
-    internal sealed class TurnSink : IAgentSink
+    internal sealed class TurnSink : IAgentSink, ITurnControlSignals
     {
         private readonly TurnPublication _publication;
         private readonly CancellationToken _turnCancellation;
         private readonly SemaphoreSlim _eventGate = new(1);
         private bool _finished;
+        private bool _stalled;
+        private readonly Stopwatch _silence = Stopwatch.StartNew();
 
         public Guid TurnId { get; }
 
+        public CancellationToken ForceStop { get; }
+
+        internal TimeSpan ToolDeadline { get; }
+
+        public CancellationToken PauseRequested => CancellationToken.None;
+
         internal bool IsPersistent => _publication.Journal is not null;
 
-        public TurnSink(Guid turnId, TurnPublication publication, CancellationToken turnCancellation)
+        public TurnSink(Guid turnId, TurnPublication publication, (CancellationToken Lifetime, CancellationToken Force, TimeSpan ToolDeadline) signals)
         {
             TurnId = turnId;
             _publication = publication;
-            _turnCancellation = turnCancellation;
+            _turnCancellation = signals.Lifetime;
+            ForceStop = signals.Force;
+            ToolDeadline = signals.ToolDeadline;
         }
 
         public async ValueTask PublishAsync(BackendEvent message, CancellationToken cancellationToken)
@@ -28,6 +39,7 @@ namespace Parley.Core
             try
             {
                 EnsureActive();
+                await RecordActivityAsync().ConfigureAwait(false);
                 var received = new BackendEventReceived(TurnId, message);
                 await _publication.PublishAsync(received).ConfigureAwait(false);
             }
@@ -47,6 +59,7 @@ namespace Parley.Core
             try
             {
                 EnsureActive();
+                await RecordActivityAsync().ConfigureAwait(false);
                 var requested = new ApprovalRequested(TurnId, call);
                 await _publication.PublishAsync(requested).ConfigureAwait(false);
 
@@ -72,6 +85,7 @@ namespace Parley.Core
                 {
                     var settled = new ApprovalSettled(TurnId, call.Id, outcome);
                     await _publication.PublishAsync(settled, accepted).ConfigureAwait(false);
+                    _silence.Restart();
                 }
             }
             finally
@@ -100,11 +114,64 @@ namespace Parley.Core
             try
             {
                 EnsureActive();
+                await RecordActivityAsync().ConfigureAwait(false);
                 await _publication.Journal!.CommitBackendSessionAsync(started, TurnId).ConfigureAwait(false);
             }
             finally
             {
                 _eventGate.Release();
+            }
+        }
+
+        public async ValueTask ReportHeartbeatAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_eventGate.Wait(0))
+            {
+                return;
+            }
+
+            try
+            {
+                EnsureActive();
+                await RecordActivityAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _eventGate.Release();
+            }
+        }
+
+        internal async ValueTask CheckLivenessAsync(TimeSpan stallAfter)
+        {
+            if (!_eventGate.Wait(0))
+            {
+                return;
+            }
+
+            try
+            {
+                if (!_finished && !_turnCancellation.IsCancellationRequested && !_stalled && _silence.Elapsed >= stallAfter)
+                {
+                    _stalled = true;
+                    var changed = new TurnLivenessChanged(TurnId, TurnLiveness.Stalled);
+                    await _publication.PublishAsync(changed).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                _eventGate.Release();
+            }
+        }
+
+        private async ValueTask RecordActivityAsync()
+        {
+            _silence.Restart();
+            if (_stalled)
+            {
+                _stalled = false;
+                var changed = new TurnLivenessChanged(TurnId, TurnLiveness.Running);
+                await _publication.PublishAsync(changed).ConfigureAwait(false);
             }
         }
 
