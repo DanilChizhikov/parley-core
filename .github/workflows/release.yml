@@ -1,0 +1,167 @@
+name: release
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  queue: max
+
+jobs:
+  pack:
+    if: >-
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'hotfix/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Read release version
+        id: version
+        run: |
+          version=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' Directory.Build.props)
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
+                "${HEAD_REF#*/}" != "$version" ]]; then
+            echo "::error::The version in Directory.Build.props must match the release branch."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+
+      - name: Wait for CI on the merge commit
+        run: |
+          for _ in {1..30}; do
+            if run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+              --branch master --commit "$SHA" --event push --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty') && [[ -n "$run_id" ]]; then
+              gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --compact --exit-status --interval 10
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::No CI push run found on master for $SHA."
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Pack Parley Core
+        run: |
+          dotnet pack src/Parley.Core/Parley.Core.csproj --configuration Release --output dist
+          test -s "dist/Parley.Core.$VERSION.nupkg"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parley-core-package
+          path: dist/Parley.Core.${{ steps.version.outputs.version }}.nupkg
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: parley-core-package
+          path: dist
+
+      - name: Publish GitHub Release
+        run: |
+          asset="Parley.Core.$VERSION.nupkg"
+          test -s "dist/$asset"
+
+          tag_sha=
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>tag-error; then
+            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$VERSION" --jq .sha)
+            if [[ "$tag_sha" != "$SHA" ]]; then
+              echo "::error::Tag $VERSION points to $tag_sha instead of $SHA."
+              exit 1
+            fi
+          elif ! grep -q '(HTTP 404)' tag-error; then
+            cat tag-error >&2
+            exit 1
+          fi
+
+          if release=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft,targetCommitish,assets); then
+            if [[ "$(jq -r .isDraft <<< "$release")" == false ]]; then
+              if [[ "$tag_sha" == "$SHA" ]] &&
+                jq -e --arg asset "$asset" '.assets | any(.name == $asset and .size > 0)' <<< "$release" >/dev/null; then
+                echo "Release $VERSION already published."
+                exit 0
+              fi
+              echo "::error::Existing release $VERSION does not match the expected tag and package."
+              exit 1
+            fi
+            if [[ "$(jq -r .targetCommitish <<< "$release")" != "$SHA" ]]; then
+              echo "::error::Draft release $VERSION targets a different commit."
+              exit 1
+            fi
+            gh release upload "$VERSION" "dist/$asset" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" --draft=false --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" "dist/$asset" --repo "$GITHUB_REPOSITORY" \
+              --target "$SHA" --title "$VERSION" --generate-notes
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+
+  back-merge:
+    needs: [pack, publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge the released commit into develop
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set the RELEASE_TOKEN repository secret."
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/merges" \
+              -f base=develop -f "head=$SHA" \
+              -f "commit_message=merged release $VERSION into develop" >/dev/null 2>merge-error; then
+            exit 0
+          fi
+          if ! grep -q '(HTTP 409)' merge-error; then
+            cat merge-error >&2
+            exit 1
+          fi
+
+          pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --base develop --head master \
+            --json url --jq '.[0].url // empty')
+          if [[ -z "$pr_url" ]]; then
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base develop --head master \
+              --title "merged release $VERSION into develop" \
+              --body "Resolve conflicts from merging master back into develop after release $VERSION.")
+          fi
+          echo "::warning::Back-merge conflicts, resolve $pr_url."
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}

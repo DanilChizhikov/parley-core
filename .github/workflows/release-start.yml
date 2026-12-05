@@ -1,0 +1,139 @@
+name: release-start
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version part to bump
+        type: choice
+        options: [patch, minor, major]
+        default: minor
+      source:
+        description: Base branch (master = hotfix)
+        type: choice
+        options: [develop, master]
+        default: develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  queue: max
+
+jobs:
+  start:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release credentials
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set the RELEASE_TOKEN repository secret."
+            exit 1
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+
+      - uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ inputs.source }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Bump version
+        id: version
+        run: |
+          props=Directory.Build.props
+          if [[ ! -f "$props" || ! -f src/Parley.Core/Parley.Core.csproj ]]; then
+            echo "::error::The source branch needs the Parley Core project before it can release."
+            exit 1
+          fi
+
+          current=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' "$props")
+          initial=false
+          if [[ -z "$current" && "$SOURCE" == develop ]] && ! grep -q '<Version>' "$props"; then
+            current=0.0.0
+            initial=true
+          fi
+          if [[ ! "$current" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected one major.minor.patch version in $props."
+            exit 1
+          fi
+
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            patch) patch=$((patch + 1)) ;;
+            *) echo "::error::Unsupported version bump."; exit 1 ;;
+          esac
+          version="$major.$minor.$patch"
+          prefix=release
+          if [[ "$SOURCE" == master ]]; then prefix=hotfix; fi
+          branch="$prefix/$version"
+
+          if git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "::error::Tag $version already exists."
+            exit 1
+          fi
+          if [[ "$initial" == true ]]; then
+            awk -v version="$version" '
+              { print }
+              !inserted && /<PropertyGroup>/ {
+                print "    <Version>" version "</Version>"
+                inserted = 1
+              }
+            ' "$props" > "$props.release"
+          else
+            sed "s:<Version>[^<]*</Version>:<Version>$version</Version>:" "$props" > "$props.release"
+          fi
+          grep -Fq "<Version>$version</Version>" "$props.release"
+          mv "$props.release" "$props"
+          {
+            echo "version=$version"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          BUMP: ${{ inputs.bump }}
+          SOURCE: ${{ inputs.source }}
+
+      - name: Push release branch
+        run: |
+          if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null; then
+            git fetch --no-tags origin "refs/heads/$BRANCH"
+            if [[ "$(git rev-parse FETCH_HEAD^)" != "$(git rev-parse HEAD)" ]] ||
+              ! git diff --quiet FETCH_HEAD --; then
+              echo "::error::Branch $BRANCH already exists with different changes."
+              exit 1
+            fi
+            exit 0
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then exit "$status"; fi
+          fi
+
+          git config user.name "$GITHUB_ACTOR"
+          git config user.email "$GITHUB_ACTOR_ID+$GITHUB_ACTOR@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add Directory.Build.props
+          git commit -m "updated version to $VERSION"
+          git push origin "HEAD:refs/heads/$BRANCH"
+        env:
+          BRANCH: ${{ steps.version.outputs.branch }}
+          VERSION: ${{ steps.version.outputs.version }}
+
+      - name: Open release PR
+        run: |
+          pr_url=$(gh pr list --base master --head "$BRANCH" --json url --jq '.[0].url // empty')
+          if [[ -z "$pr_url" ]]; then
+            pr_url=$(gh pr create --base master --head "$BRANCH" \
+              --title "release $VERSION" \
+              --body "Release $VERSION from $SOURCE. Use a merge commit to publish the Parley.Core package and preserve branch history.")
+          fi
+          echo "$pr_url" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          BRANCH: ${{ steps.version.outputs.branch }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SOURCE: ${{ inputs.source }}
