@@ -210,6 +210,74 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    public async Task NativePolicyUsesProfileAndDeniesUnityToolWithoutGrant()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var options = new CodexOptions
+        {
+            UseNativeToolPolicy = true,
+            NativeHome = stored.CodexHome,
+            ReasoningEffort = "high"
+        };
+        var host = new TurnHost();
+        var backend = new CodexBackend(process, options);
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("unity_test", ToolEffect.Read, PermissionMode.AcceptEdits);
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await ExpectMethodAsync(process, "initialize", token);
+        Assert.AreEqual(stored.CodexHome, process.Request!.Environment["CODEX_HOME"]);
+        process.Send(lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(lines[1]);
+        var thread = await ExpectMethodAsync(process, "thread/start", token);
+        Assert.AreEqual("unity_test", thread["params"]!["dynamicTools"]![0]!["name"]!.GetValue<string>());
+        process.Send(lines[2]);
+        var turn = await ExpectMethodAsync(process, "turn/start", token);
+        Assert.AreEqual("high", turn["params"]!["effort"]!.GetValue<string>());
+        process.Send(lines[6]);
+        process.Send("""
+            {"id":99,"method":"item/tool/call","params":{"threadId":"thread-example","turnId":"turn-example","callId":"test","tool":"unity_test","arguments":{}}}
+            """);
+        var denial = await process.ReceiveAsync(token);
+        Assert.IsFalse(denial["result"]!["success"]!.GetValue<bool>());
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        Assert.IsFalse(host.Events.OfType<ApprovalRequested>().Any());
+    }
+
+    [TestMethod]
+    public async Task NativeForkStartsTheTurnOnTheNewThread()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        request = request with { Session = request.Session with { ForkBackendSessionId = "parent-thread" } };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send(lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(lines[1]);
+        var fork = await ExpectMethodAsync(process, "thread/fork", token);
+        Assert.AreEqual("parent-thread", fork["params"]!["threadId"]!.GetValue<string>());
+        process.Send(lines[2]);
+        var turn = await ExpectMethodAsync(process, "turn/start", token);
+        Assert.AreEqual("thread-example", turn["params"]!["threadId"]!.GetValue<string>());
+        process.Send(lines[6]);
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+    }
+
+    [TestMethod]
     public async Task GovernedCodexDeniesPermissionEscalationAndKeepsUserInput()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

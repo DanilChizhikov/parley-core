@@ -27,6 +27,12 @@ namespace Parley.Core.Claude
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var fork = request.Session.ForkBackendSessionId;
+            if (fork is not null && (string.IsNullOrWhiteSpace(fork) || request.Session.BackendSessionId is not null))
+            {
+                throw new AgentBackendException("claude_fork_invalid", "A fork requires a source conversation and a new session.");
+            }
+
             var policy = request.ToolPolicy;
             var mode = policy is null ? ToNativeMode(request.Mode) : "default";
             if (request.Mode == PermissionMode.FullAuto && _processRunner is not IGovernedClaudeRunner)
@@ -74,7 +80,7 @@ namespace Parley.Core.Claude
                         ThrowIfFailed(result);
                         return;
                     }
-                    catch (AgentBackendException error) when (error.Code == ClaudeMissingSession.Code && attempt == 0 &&
+                    catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
                         !cancellationToken.IsCancellationRequested && (turn?.CanReplay ?? true))
                     {
                         await StopAsync().ConfigureAwait(false);
@@ -115,7 +121,8 @@ namespace Parley.Core.Claude
             _context is { } previous && session.Id == previous.Id && session.WorkingDirectory == previous.WorkingDirectory;
 
         private bool CanReuse(TurnRequest request) =>
-            _transport is not null && request.Mode == _mode && ReferenceEquals(request.ToolPolicy, _policy) && IsSameSession(request.Session) &&
+            request.Session.ForkBackendSessionId is null && _transport is not null && request.Mode == _mode &&
+            ReferenceEquals(request.ToolPolicy, _policy) && IsSameSession(request.Session) &&
             (request.Session.BackendSessionId is null || request.Session.BackendSessionId == _sessionId ||
                 request.Session.BackendSessionId == _context?.BackendSessionId);
 
@@ -123,17 +130,18 @@ namespace Parley.Core.Claude
         {
             var profile = _options.Authentication ?? new ClaudeAuthProfile();
             var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
-            var arguments = BuildArguments(mode, auth.Settings, turn.ToolPolicy);
+            var arguments = BuildArguments(mode, auth.Settings, turn);
             var request = new ProcessRequest(_options.Executable, arguments, turn.Session.WorkingDirectory);
             request = request.WithEnvironment(auth.Variables);
             var running = turn.Mode == PermissionMode.FullAuto
                 ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
                 : await _processRunner.StartAsync(request, token).ConfigureAwait(false);
-            return new ClaudeTransport(running, _sessionId);
+            return new ClaudeTransport(running, turn.Session.ForkBackendSessionId ?? _sessionId);
         }
 
-        private List<string> BuildArguments(string mode, JObject settings, SessionToolPolicy? policy)
+        private List<string> BuildArguments(string mode, JObject settings, TurnRequest turn)
         {
+            var policy = turn.ToolPolicy;
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
             var config = SdkMcpBridge.Configuration(bridge);
             var json = ClaudeWire.Serialize(config);
@@ -159,7 +167,14 @@ namespace Parley.Core.Claude
 
             var settingsJson = ClaudeWire.Serialize(settings);
             AddOption(arguments, "--settings", settingsJson);
-            AddOption(arguments, "--resume", _sessionId);
+            var fork = turn.Session.ForkBackendSessionId;
+            AddOption(arguments, "--resume", fork ?? _sessionId);
+            if (fork is not null)
+            {
+                arguments.Add("--fork-session");
+                arguments.Add($"--session-id={turn.Session.Id:D}");
+            }
+
             AddOption(arguments, "--model", _options.Model);
             AddOption(arguments, "--effort", _options.Effort);
             AddOption(arguments, "--tools", policy is null ? _options.ToolNames : string.Empty);

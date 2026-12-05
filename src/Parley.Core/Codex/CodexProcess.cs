@@ -107,6 +107,16 @@ namespace Parley.Core.Codex
                 variables["OPENAI_BASE_URL"] = null;
             }
 
+            if (_options.NativeHome is { } home)
+            {
+                if (!Path.IsPathFullyQualified(home))
+                {
+                    throw new AgentBackendException("codex_native_home_invalid", "The native Codex home must be absolute.");
+                }
+
+                variables["CODEX_HOME"] = home;
+            }
+
             return request.WithEnvironment(variables);
         }
 

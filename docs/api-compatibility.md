@@ -82,3 +82,7 @@ PARLEY_CODEX_CONTRACT_EXECUTABLE="$(command -v codex)" dotnet test Parley.slnx -
 ```
 
 Turns created without `ToolPolicy` use the compatibility paths for legacy tool executors and native backend permissions. These paths use the backend's existing approval and sandbox controls, without the common registry, Unity grant or lease-bound tool dispatch.
+
+The Unity host can set `CodexOptions.UseNativeToolPolicy` and record `CodexBackend.NativeToolPolicyCapability` when creating a leased session. Native Codex uses the host's CLI profile, and registered host tools go through the lease and tool policy. The native CLI remains responsible for sandboxing its own commands. This mode supports Manual, Accept Edits, and Plan. Existing isolated sessions require their original governed runtime. `CodexOptions.ReasoningEffort` applies to native turns, including plan turns.
+
+Set `SessionContext.ForkBackendSessionId` when first opening a new Claude or native Codex conversation fork. Persist the new ID reported by `BackendSessionStarted` and pass it as `BackendSessionId` on later turns.
