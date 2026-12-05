@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <EnableSourceLink>false</EnableSourceLink>
+    <Version>0.5.0</Version>
+  </PropertyGroup>
+</Project>

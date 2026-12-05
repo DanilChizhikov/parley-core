@@ -1,0 +1,593 @@
+using System.Text;
+using System.Threading.Channels;
+using FluentAssertions;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using Newtonsoft.Json.Linq;
+using NSubstitute;
+using Parley.Core.Claude;
+
+namespace Parley.Core.Tests;
+
+[TestClass]
+public sealed class ClaudeCodeTests
+{
+    [TestMethod]
+    [DataRow("result", true, null)]
+    [DataRow("stderr", true, null)]
+    [DataRow("progress", false, "claude_session_not_found")]
+    [DataRow("unrelated", false, "claude_turn_failed")]
+    public async Task RestartsOnlyAnUnstartedMissingConversation(string failure, bool recovers, string? code)
+    {
+        const string staleId = "22222222-2222-4222-8222-222222222222";
+        const string newId = "33333333-3333-4333-8333-333333333333";
+        var diagnostic = $"No conversation found with session ID: {staleId}";
+        var stderr = failure == "stderr" ? diagnostic : null;
+        var lost = new RecoveryProcess(stderr, output =>
+        {
+            if (failure == "progress")
+            {
+                output.Send("""{"type":"assistant","message":{"content":[{"type":"text","text":"Started."}]}}""");
+            }
+
+            var message = failure == "unrelated" ? "Unrelated failure" : diagnostic;
+            var detail = new JArray(message);
+            var result = new JObject { ["type"] = "result", ["is_error"] = true, ["errors"] = detail };
+            output.Send(result.ToString(Newtonsoft.Json.Formatting.None));
+        });
+        var recovered = new RecoveryProcess(null, output =>
+        {
+            var result = new JObject { ["type"] = "result", ["subtype"] = "success", ["session_id"] = newId, ["result"] = "done" };
+            output.Send(result.ToString(Newtonsoft.Json.Formatting.None));
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        var first = ValueTask.FromResult<IRunningProcess>(lost);
+        var second = ValueTask.FromResult<IRunningProcess>(recovered);
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(first, second);
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project", staleId);
+        var image = new TurnImage("image/png", "hello"u8.ToArray());
+        var request = new TurnRequest(string.Empty, context) { Images = [image] };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(recovers ? TurnStatus.Completed : TurnStatus.Failed, finished.Status);
+        Assert.AreEqual(code, finished.ErrorCode);
+        Assert.AreEqual(1, host.Events.OfType<TurnFinished>().Count());
+        var requests = runner.ReceivedCalls().Select(call => (ProcessRequest)call.GetArguments()[0]!).ToArray();
+        Assert.AreEqual(recovers ? 2 : 1, requests.Length);
+        Assert.IsTrue(requests[0].Arguments.Contains("--resume=" + staleId));
+        if (recovers)
+        {
+            Assert.IsFalse(requests[1].Arguments.Any(argument => argument.StartsWith("--resume=", StringComparison.Ordinal)));
+            var content = (JArray)recovered.UserMessages.Single()["message"]!["content"]!;
+            Assert.AreEqual(1, content.Count);
+            Assert.AreEqual("image/png", (string?)content[0]["source"]!["media_type"]);
+            Assert.AreEqual("aGVsbG8=", (string?)content[0]["source"]!["data"]);
+            var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+            Assert.AreEqual(newId, events.OfType<BackendSessionStarted>().Single().BackendSessionId);
+            Assert.AreEqual("claude_session_not_found", events.OfType<BackendNotice>().Single().Code);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReplaysTextAndApprovalAndKeepsProcessForNextTurn()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project", "22222222-2222-4222-8222-222222222222");
+        var request = new TurnRequest("hello", context);
+
+        var first = await session.RunTurnAsync(request, timeout.Token);
+        var second = await session.RunTurnAsync(request, timeout.Token);
+
+        first.Status.Should().Be(TurnStatus.Completed);
+        second.Status.Should().Be(TurnStatus.Completed);
+        runner.Starts.Should().Be(1);
+        runner.Request!.Arguments.Should().Contain("--resume=22222222-2222-4222-8222-222222222222");
+        runner.Request.Arguments.Should().NotContain("--allow-dangerously-skip-permissions");
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<TextDelta>().Select(item => item.Text).Should().Equal("Before approval. ", "Before approval. ");
+        events.OfType<ToolCompleted>().Should().HaveCount(2);
+        events.OfType<BackendNotice>().Should().Contain(item => item.Code == "claude_rate_limit");
+        events.OfType<UsageReported>().Should().HaveCount(2);
+        host.Events.OfType<ApprovalSettled>().Should().OnlyContain(item => item.Outcome == ApprovalOutcome.Denied);
+    }
+
+    [TestMethod]
+    public async Task CancelInterruptsWhileApprovalIsPendingAndClosesTransport()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var host = new ReplayHost { WaitForDecision = true };
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+        var turn = session.RunTurnAsync(request, cancellation.Token);
+        await host.Approval.Task.WaitAsync(timeout.Token);
+
+        cancellation.Cancel();
+        var result = await turn.WaitAsync(timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Cancelled);
+        runner.Process.Interrupted.Should().BeTrue();
+        runner.Process.Disposed.Should().BeTrue();
+        host.Events.OfType<ApprovalSettled>().Should().ContainSingle(item => item.Outcome == ApprovalOutcome.Cancelled);
+    }
+
+    [TestMethod]
+    public async Task NativeCancelSettlesApprovalWithoutInterruptingTurn()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var host = new ReplayHost { WaitForDecision = true };
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+        var turn = session.RunTurnAsync(request, timeout.Token);
+        await host.Approval.Task.WaitAsync(timeout.Token);
+
+        runner.Process.CancelApproval();
+        var result = await turn.WaitAsync(timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        runner.Process.Interrupted.Should().BeFalse();
+        host.Events.OfType<ApprovalSettled>().Should().ContainSingle(item => item.Outcome == ApprovalOutcome.Cancelled);
+    }
+
+    [TestMethod]
+    public async Task ApprovalJournalFailureStopsClaudeWhileItIsWaitingForTheResponse()
+    {
+        var runner = new ReplayRunner();
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var storage = Substitute.For<ISessionStore>();
+        var snapshot = new SessionCapabilitySnapshot([], []);
+        var configuration = new SessionCreateRequest("/project", "claude", snapshot);
+        var metadata = new SessionMetadata(Guid.NewGuid(), DateTimeOffset.UtcNow, configuration);
+        var failure = new IOException("disk full");
+        var failed = ValueTask.FromException(failure);
+        storage.AppendAsync(metadata.Id, Arg.Is<SessionRecord>(record => record.Kind == "approval_requested"), default)
+            .Returns(failed);
+        var binding = new SessionBinding(storage, metadata);
+        await using var session = new AgentSession(backend, host, binding);
+        var context = metadata.CreateContext();
+        var request = new TurnRequest("hello", context);
+        var timeout = TimeSpan.FromSeconds(10);
+
+        var error = await Assert.ThrowsExactlyAsync<SessionPersistenceException>(
+            () => session.RunTurnAsync(request, default).WaitAsync(timeout));
+
+        Assert.AreSame(failure, error.InnerException);
+        Assert.IsTrue(runner.Process.Disposed);
+        Assert.IsFalse(host.Approval.Task.IsCompleted);
+        Assert.IsFalse(host.Events.OfType<TurnFinished>().Any());
+    }
+
+    [TestMethod]
+    public async Task FullAutoAndPredispatchCancellationDoNotLaunchChild()
+    {
+        var runner = new ReplayRunner();
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var fullAuto = new TurnRequest("hello", context, PermissionMode.FullAuto);
+        var rejected = await session.RunTurnAsync(fullAuto, CancellationToken.None);
+        var cancelledToken = new CancellationToken(canceled: true);
+        var request = new TurnRequest("hello", context);
+        var cancelled = await session.RunTurnAsync(request, cancelledToken);
+
+        rejected.ErrorCode.Should().Be("unsupported_permission_mode");
+        cancelled.Status.Should().Be(TurnStatus.Cancelled);
+        runner.Starts.Should().Be(0);
+    }
+
+    [TestMethod]
+    public async Task ReadsReferencedCredentialsOnlyForChildEnvironment()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var host = new ReplayHost();
+        var secrets = new ReplaySecretStore();
+        var authentication = new ClaudeAuthProfile { Method = ClaudeAuthMethod.ApiKey, SecretPrefix = "replay" };
+        var options = new ClaudeOptions("claude") { Authentication = authentication };
+        var backend = new ClaudeCodeBackend(runner, options, secrets);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        secrets.Key.Should().Be("replay/apiKey");
+        runner.Request!.Environment["ANTHROPIC_API_KEY"].Should().Be("replay-value");
+        runner.Request.Environment["CLAUDE_CODE_OAUTH_TOKEN"].Should().BeNull();
+        runner.Request.Arguments.Should().NotContain(item => item.Contains("replay-value"));
+    }
+
+    [TestMethod]
+    [DataRow(PermissionMode.Plan, 0)]
+    [DataRow(PermissionMode.Manual, 1)]
+    public async Task ControlRequestsRespectPermissionMode(PermissionMode mode, int expectedInvocations)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        var host = new ReplayHost { Approve = true };
+        var bridge = new ReplayToolBridge();
+        var options = new ClaudeOptions("claude") { ToolBridge = bridge };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context, mode);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        bridge.Invocations.Should().Be(expectedInvocations);
+        runner.Process.McpWasError.Should().Be(mode == PermissionMode.Plan);
+        var expectedPermission = mode == PermissionMode.Plan ? "deny" : "allow";
+        runner.Process.Permission.Should().Be(expectedPermission);
+        host.Events.OfType<ApprovalRequested>().Should().HaveCount(expectedInvocations * 2);
+    }
+
+    [TestMethod]
+    [DataRow(ToolEffect.Read, false)]
+    [DataRow(ToolEffect.Edit, true)]
+    public async Task GovernedMcpDispatchesThroughRegistryAndDeniesNativeTools(ToolEffect effect, bool denied)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        var host = new ReplayHost { Approve = true };
+        var legacy = new ReplayToolBridge();
+        var options = new ClaudeOptions("claude") { ToolBridge = legacy, ToolNames = "Bash" };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", effect, PermissionMode.Plan);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        runner.Request!.Arguments.Should().Contain("--tools=");
+        runner.Process.Permission.Should().Be("deny");
+        runner.Process.McpWasError.Should().Be(denied);
+        legacy.Invocations.Should().Be(0);
+        host.Events.OfType<ApprovalRequested>().Should().BeEmpty();
+        var completed = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).OfType<ToolCompleted>().Single();
+        completed.IsError.Should().Be(denied);
+        if (!denied)
+        {
+            completed.Result.Should().Be("governed-result");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true, true, null)]
+    [DataRow(true, false, "tool_mode_unavailable")]
+    [DataRow(false, true, "claude_governed_runtime_unavailable")]
+    public async Task ClaudeFullAutoRequiresGovernedRuntimeAndWorktree(bool governed, bool worktree, string? errorCode)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var process = new ReplayRunner();
+        process.Process.CheckToolPolicy = true;
+        var runner = new GovernedRunner(process);
+        var host = new ReplayHost { Approve = true };
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(governed ? runner : process, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude", worktree);
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Process, PermissionMode.FullAuto);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(errorCode, result.ErrorCode);
+        Assert.AreEqual(errorCode is null, process.Request is not null);
+        if (errorCode is null)
+        {
+            Assert.AreEqual(TurnStatus.Completed, result.Status);
+            Assert.AreEqual(false, process.Process.McpWasError);
+            Assert.AreEqual("deny", process.Process.Permission);
+            Assert.IsFalse(host.Events.OfType<ApprovalRequested>().Any());
+        }
+    }
+
+    private sealed class GovernedRunner(ReplayRunner process) : IGovernedClaudeRunner
+    {
+        public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("FullAuto must use the governed runtime.");
+
+        public ValueTask<IRunningProcess> StartGovernedAsync(ProcessRequest request, CancellationToken cancellationToken) =>
+            process.StartAsync(request, cancellationToken);
+    }
+
+    private sealed class ReplayToolBridge : IClaudeToolBridge
+    {
+        public IReadOnlyList<ClaudeHostTool> Tools { get; } =
+            [new ClaudeHostTool("test", "Run a replay tool.", """{"type":"object"}""")];
+
+        public int Invocations { get; private set; }
+
+        public ValueTask<string> InvokeAsync(ToolCall call, CancellationToken cancellationToken)
+        {
+            Invocations++;
+            return ValueTask.FromResult("Tool result.");
+        }
+    }
+
+    private sealed class ReplaySecretStore : ISecretStore
+    {
+        public string? Key { get; private set; }
+
+        public ValueTask<string?> GetAsync(string key, CancellationToken cancellationToken)
+        {
+            Key = key;
+            return ValueTask.FromResult<string?>("replay-value");
+        }
+
+        public ValueTask SetAsync(string key, string value, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public ValueTask DeleteAsync(string key, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class ReplayHost : ISessionHost
+    {
+        public bool WaitForDecision { get; init; }
+
+        public bool Approve { get; init; }
+
+        public List<SessionEvent> Events { get; } = [];
+
+        public TaskCompletionSource Approval { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public ValueTask PublishAsync(SessionEvent message)
+        {
+            Events.Add(message);
+            return ValueTask.CompletedTask;
+        }
+
+        public async ValueTask<ApprovalDecision> RequestApprovalAsync(ApprovalRequest request, CancellationToken cancellationToken)
+        {
+            Approval.TrySetResult();
+            if (WaitForDecision)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            return new ApprovalDecision(Approve);
+        }
+    }
+
+    private sealed class ReplayRunner : IProcessRunner
+    {
+        public int Starts { get; private set; }
+
+        public ProcessRequest? Request { get; private set; }
+
+        public ReplayProcess Process { get; } = new();
+
+        public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken)
+        {
+            Request = request;
+            Starts++;
+            return ValueTask.FromResult<IRunningProcess>(Process);
+        }
+    }
+
+    private sealed class ReplayProcess : IRunningProcess
+    {
+        private readonly ReplayOutput _output = new();
+        private readonly string[] _fixture;
+
+        public bool Interrupted { get; private set; }
+
+        public bool Disposed { get; private set; }
+
+        public bool CheckToolPolicy { get; set; }
+
+        public bool? McpWasError { get; private set; }
+
+        public string? Permission { get; private set; }
+
+        public Stream StandardInput { get; }
+
+        public Stream StandardOutput => _output;
+
+        public Stream StandardError => Stream.Null;
+
+        public ReplayProcess()
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "Replay", "claude", "v1", "turn.jsonl");
+            _fixture = File.ReadAllLines(path);
+            StandardInput = new ReplayInput(OnCommand);
+        }
+
+        public ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken) => ValueTask.FromResult(0);
+
+        public ValueTask TerminateAsync(CancellationToken cancellationToken)
+        {
+            _output.Complete();
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposed = true;
+            return TerminateAsync(CancellationToken.None);
+        }
+
+        public void CancelApproval()
+        {
+            _output.Send("""{"type":"control_cancel_request","request_id":"permission_1"}""");
+            SendFixture(6, _fixture.Length);
+        }
+
+        private void OnCommand(JObject command)
+        {
+            var subtype = (string?)command["request"]?["subtype"];
+            if (subtype is "initialize" or "set_permission_mode")
+            {
+                var response = new JObject
+                {
+                    ["type"] = "control_response",
+                    ["response"] = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] }
+                };
+                var json = response.ToString(Newtonsoft.Json.Formatting.None);
+                _output.Send(json);
+            }
+            else if (subtype == "interrupt")
+            {
+                Interrupted = true;
+            }
+            else if ((string?)command["type"] == "user")
+            {
+                if (CheckToolPolicy)
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"mcp","request":{"subtype":"mcp_message","server_name":"parley","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test","arguments":{}}}}}
+                        """);
+                }
+                else
+                {
+                    SendFixture(0, 5);
+                }
+            }
+            else if ((string?)command["response"]?["request_id"] == "mcp")
+            {
+                McpWasError = (bool?)command["response"]?["response"]?["mcp_response"]?["result"]?["isError"];
+                _output.Send("""
+                    {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
+                    """);
+            }
+            else if ((string?)command["response"]?["request_id"] == "policy")
+            {
+                Permission = (string?)command["response"]?["response"]?["behavior"];
+                _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
+            }
+            else if ((string?)command["response"]?["response"]?["behavior"] == "deny")
+            {
+                SendFixture(5, _fixture.Length);
+            }
+        }
+
+        private void SendFixture(int from, int to)
+        {
+            for (var i = from; i < to; i++)
+            {
+                _output.Send(_fixture[i]);
+            }
+        }
+    }
+
+    private sealed class RecoveryProcess : IRunningProcess
+    {
+        private readonly ReplayOutput _output = new();
+
+        public Stream StandardInput { get; }
+        public Stream StandardOutput => _output;
+        public Stream StandardError { get; }
+        public List<JObject> UserMessages { get; } = [];
+
+        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser)
+        {
+            StandardError = new MemoryStream(Encoding.UTF8.GetBytes(stderr ?? string.Empty));
+            StandardInput = new ReplayInput(command =>
+            {
+                if ((string?)command["request"]?["subtype"] == "initialize")
+                {
+                    if (stderr is not null)
+                    {
+                        _output.Complete();
+                        return;
+                    }
+
+                    var response = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] };
+                    var message = new JObject { ["type"] = "control_response", ["response"] = response };
+                    _output.Send(message.ToString(Newtonsoft.Json.Formatting.None));
+                }
+                else if ((string?)command["type"] == "user")
+                {
+                    UserMessages.Add(command);
+                    onUser(_output);
+                }
+            });
+        }
+
+        public ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken) => ValueTask.FromResult(0);
+
+        public ValueTask TerminateAsync(CancellationToken cancellationToken)
+        {
+            _output.Complete();
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync() => TerminateAsync(CancellationToken.None);
+    }
+
+    private sealed class ReplayInput(Action<JObject> receive) : MemoryStream
+    {
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var bytes = buffer.AsMemory(offset, count);
+            return WriteAsync(bytes, cancellationToken).AsTask();
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var json = Encoding.UTF8.GetString(buffer.Span);
+            var message = JObject.Parse(json);
+            receive(message);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ReplayOutput : MemoryStream
+    {
+        private readonly Channel<byte[]> _lines = Channel.CreateUnbounded<byte[]>();
+
+        public void Send(string line)
+        {
+            var bytes = Encoding.UTF8.GetBytes(line + "\n");
+            _lines.Writer.TryWrite(bytes);
+        }
+
+        public void Complete() => _lines.Writer.TryComplete();
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            var bytes = buffer.AsMemory(offset, count);
+            return ReadAsync(bytes, cancellationToken).AsTask();
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!await _lines.Reader.WaitToReadAsync(cancellationToken) || !_lines.Reader.TryRead(out var line))
+            {
+                return 0;
+            }
+
+            line.CopyTo(buffer);
+            return line.Length;
+        }
+    }
+}

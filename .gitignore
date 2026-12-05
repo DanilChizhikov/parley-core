@@ -45,6 +45,7 @@ ScaffoldingReadMe.txt
 CodeCoverage/
 .local
 .agents
+/.parley/
 
 # MSBuild Binary and Structured Log
 *.binlog

@@ -1,0 +1,25 @@
+{
+  "models": [
+    {
+      "slug": "gpt-5.5",
+      "display_name": "GPT-5.5",
+      "supported_reasoning_levels": [
+        { "effort": "medium", "description": "Medium reasoning effort" }
+      ],
+      "default_reasoning_level": "medium",
+      "shell_type": "disabled",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 0,
+      "support_verbosity": false,
+      "truncation_policy": { "mode": "tokens", "limit": 10000 },
+      "context_window": 272000,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"],
+      "include_apps_usage_instructions": false,
+      "model_messages": {
+        "instructions_template": "Use the host tools registered for this session. Follow host permission decisions."
+      }
+    }
+  ]
+}

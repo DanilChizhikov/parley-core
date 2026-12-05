@@ -1,0 +1,49 @@
+model = "gpt-5.5"
+model_provider = "parley"
+model_catalog_json = "/opt/parley/models.json"
+cli_auth_credentials_store = "ephemeral"
+forced_login_method = "api"
+approval_policy = "never"
+sandbox_mode = "read-only"
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[agents]
+enabled = false
+
+[analytics]
+enabled = false
+
+[tools.update_plan]
+enabled = false
+
+[tools.experimental_request_user_input]
+enabled = false
+
+[model_providers.parley]
+name = "Parley Responses"
+base_url = "http://127.0.0.1:8793/v1"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false
+request_max_retries = 0
+stream_max_retries = 0
+
+[features]
+apps = false
+code_mode = false
+code_mode_host = false
+goals = false
+hooks = false
+in_app_browser = false
+memories = false
+multi_agent_v2 = false
+plugins = false
+request_permissions_tool = false
+shell_snapshot = false
+shell_tool = false
+skip_host_skill_discovery = true
+sleep_tool = false
+tool_suggest = false
+unified_exec = false
+view_image = false

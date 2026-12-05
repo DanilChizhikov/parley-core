@@ -1,0 +1,7 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}
+{"id":3,"result":{"thread":{"id":"thread-example"},"model":"example-model"}}
+{"id":4,"result":{"turn":{"id":"turn-example","status":"inProgress"}}}
+{"id":"file-approval","method":"item/fileChange/requestApproval","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"patch-example","grantRoot":"/example"}}
+{"id":5,"result":{}}
+{"method":"turn/completed","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"interrupted"}}}
