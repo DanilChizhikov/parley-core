@@ -26,7 +26,11 @@ Create one `AgentSession` per backend instance. The session owns backend disposa
 
 `TurnStarted` precedes adapter output. Adapters await sink calls and keep them within the lifetime of `RunTurnAsync`. Delivery to the host is serialized. Await a published event to establish its ordering relative to later calls. The host completes publication once it has accepted an event and dispatches to its UI thread as required. The host must keep publication available through terminal delivery even if the turn is cancelled.
 
+Set `TurnRequest.Images` to ordered `TurnImage` values with a PNG, JPEG, GIF or WebP MIME type and at most 8 MiB per image. The adapter may receive an empty prompt with images. Claude and Codex send native image inputs. Set `OpenAiCompatibleOptions.Vision` for an image-capable endpoint. Without Vision, the local adapter adds a text notice to the message. Core journals store the number of images and keep their bytes in memory. Native providers maintain their own conversation storage.
+
 An approval publishes `ApprovalRequested` and waits for the host decision. It publishes `ApprovalSettled` before the awaited sink call finishes. Cancellation ends the wait even if the host has yet to answer. Hosts use the cancellation token to dismiss pending UI. `TurnFinished` is the single terminal event and is published after backend work and awaited approvals have settled. It reports completed, cancelled or failed. Adapters may supply a stable non-sensitive `AgentBackendException.Code`; other exceptions produce `backend_failure`. Adapters cooperate with cancellation and finish work before returning. Disposal requests cancellation, waits for the turn, and disposes the backend once.
+
+Codex publishes ordered plan snapshots as `CodexPlanUpdated`. A successfully completed native plan turn with a final plan requests `ExitPlanMode` through the host. The call has `IsPlanReview` set and carries the final text as `plan` in its arguments. Hosts can start a separate turn after the original turn finishes. Approval grants no additional tool permissions in the original turn.
 
 `ISecretStore` is implemented by hosts using Windows Credential Manager, macOS Keychain or libsecret. A missing entry returns null. Secret values stay outside turns, events, project files and logs. `IFileSystem` and `IProcessRunner` establish platform seams. The stream caller owns an opened file and each process owns its redirected streams. Process environment entries override inherited values, with null indicating removal. Process disposal releases owned resources and terminates the child if it is still running.
 
@@ -59,7 +63,7 @@ The dispatcher checks current lease ownership immediately before handing off a t
 | Codex | Codex CLI 0.169.1 with an `IGovernedCodexRunner` and a leased persistent session. | Requires the same runtime and a verified worktree. |
 | OpenAI-compatible | Structured and text tool calls share the dispatcher. | Unavailable because the adapter has no worktree capability. |
 
-The trusted runners must prevent side effects through native tools, configuration, hooks, external MCP and plugins. The standard console process runner exposes only legacy execution. Codex sets read-only, network-off tool permissions and denies native command, edit and permission escalation requests. Native user input continues through the host approval protocol.
+Trusted runners must prevent side effects through native tools, configuration, hooks, external MCP and plugins. The standard Claude runner uses CLI restrictions in Manual, Accept Edits and Plan. These modes use the SDK MCP bridge and the registry when a tool policy is supplied. Process-level isolation for Claude Full-auto requires `IGovernedClaudeRunner`. Governed Codex requires its trusted runtime, sets read-only, network-off tool permissions and denies native command, edit and permission escalation requests. Native user input continues through the host approval protocol.
 
 ### Governed Codex persistence
 

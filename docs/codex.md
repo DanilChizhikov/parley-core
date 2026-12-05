@@ -12,6 +12,8 @@ Manual uses a read-only sandbox and requests approval for actions outside it. Ac
 
 Core hosts decide through `ISessionHost.RequestApprovalAsync`. Approvals apply to the original native operation. If the host supplies replacement arguments for a native operation, the adapter declines it. User input accepts `UpdatedArgumentsJson` with an `answers` object keyed by question ID, or an answer in `Message`. Ctrl+C interrupts the active turn and stops the child process if it does not settle.
 
+The console shows plan steps as Codex updates them. After a successful planning turn it presents the final plan for review. In interactive mode, enter `yes` to continue in Manual using the same Codex thread, or enter feedback to revise the plan. A blank answer or `no` ends the interaction. Without interactive input the console leaves the plan for review and stops after the planning turn.
+
 ## Authentication
 
 The default uses CLI-managed credentials, including the CLI's existing `CODEX_HOME` and its credential configuration. The console exposes native browser login, device login, status and logout.

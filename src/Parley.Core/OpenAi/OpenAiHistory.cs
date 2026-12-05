@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -24,55 +25,121 @@ namespace Parley.Core.OpenAi
         public void Add(string role, string text)
         {
             var message = Message(role, text);
+            Add(message);
+        }
+
+        internal void Add(JObject message)
+        {
             var group = new List<JObject> { message };
             Groups.Add(group);
         }
 
-        internal async Task RestoreAsync(SessionAccess access, CancellationToken token)
+        internal async Task RestoreAsync(IAsyncEnumerable<SessionHistoryEntry> history, CancellationToken token)
         {
             var restored = new List<List<JObject>>();
+            var rounds = new List<List<JObject>>();
             var text = new StringBuilder();
-            Guid? turn = null;
-            string? prompt = null;
-            await foreach (var entry in access.ReadHistoryAsync(cancellationToken: token).ConfigureAwait(false))
+            SessionRecord? start = null;
+            await foreach (var entry in history.WithCancellation(token).ConfigureAwait(false))
             {
                 var record = entry.Record;
                 if (record.Kind == "turn_started")
                 {
-                    turn = record.TurnId;
-                    prompt = record.Prompt;
+                    start = record;
                     text.Clear();
+                    rounds.Clear();
+                    continue;
                 }
-                else if (record.TurnId == turn && record.Kind == "text")
-                {
-                    text.Append(record.Text);
-                }
-                else if (record.TurnId == turn && record.Kind == "turn_finished" &&
-                    record.Status == nameof(TurnStatus.Completed) && prompt is not null)
-                {
-                    var response = text.ToString();
-                    if (prompt.Trim() == "/compact")
-                    {
-                        if (response.Length != 0)
-                        {
-                            restored.Clear();
-                            var summary = SummaryGroups(response);
-                            restored.AddRange(summary);
-                        }
-                    }
-                    else
-                    {
-                        var user = Message("user", prompt);
-                        var assistant = Message("assistant", response);
-                        var group = new List<JObject> { user, assistant };
-                        restored.Add(group);
-                    }
 
-                    turn = null;
+                if (start is null || start.TurnId != record.TurnId)
+                {
+                    continue;
+                }
+
+                switch (record.Kind)
+                {
+                    case "text":
+                        text.Append(record.Text);
+                        break;
+                    case "openai_round":
+                        var round = ReadRound(record.Result!);
+                        rounds.Add(round);
+                        break;
+                    case "turn_finished":
+                        if (record.Status == nameof(TurnStatus.Completed))
+                        {
+                            var response = text.ToString();
+                            RestoreTurn(restored, start, (rounds, response));
+                        }
+
+                        start = null;
+                        break;
                 }
             }
 
             Groups.AddRange(restored);
+        }
+
+        private static void RestoreTurn(List<List<JObject>> history, SessionRecord start,
+            (List<List<JObject>> Rounds, string Response) turn)
+        {
+            var prompt = start.Prompt!;
+            if (start.ImageCount is null && prompt.Trim() == "/compact")
+            {
+                if (turn.Response.Length != 0)
+                {
+                    history.Clear();
+                    var summary = SummaryGroups(turn.Response);
+                    history.AddRange(summary);
+                }
+
+                return;
+            }
+
+            if (start.ImageCount is int count)
+            {
+                prompt += $"\n\n[{count} image attachment(s) unavailable after reopening the session.]";
+            }
+
+            var user = Message("user", prompt);
+            if (turn.Rounds.Count == 0)
+            {
+                var assistant = Message("assistant", turn.Response);
+                var legacy = new List<JObject> { user, assistant };
+                history.Add(legacy);
+                return;
+            }
+
+            var request = new List<JObject> { user };
+            history.Add(request);
+            history.AddRange(turn.Rounds);
+        }
+
+        private static List<JObject> ReadRound(string json)
+        {
+            JArray messages;
+            try
+            {
+                messages = JArray.Parse(json);
+            }
+            catch (JsonException error)
+            {
+                throw new InvalidDataException("Invalid OpenAI history round.", error);
+            }
+
+            var round = new List<JObject>(messages.Count);
+            for (var i = 0; i < messages.Count; i++)
+            {
+                if (messages[i] is not JObject message || message["content"]?.Type != JTokenType.String ||
+                    (i == 0 ? (string?)message["role"] != "assistant" : (string?)message["role"] is not ("user" or "tool")))
+                {
+                    throw new InvalidDataException("Invalid OpenAI history message.");
+                }
+
+                round.Add(message);
+            }
+
+            return round.Count > 0 ? round : throw new InvalidDataException("Empty OpenAI history round.");
         }
 
         internal static List<JObject>[] SummaryGroups(string summary)
@@ -161,6 +228,20 @@ namespace Parley.Core.OpenAi
 
         private int Tokens(JToken message)
         {
+            if (message is JObject item && item["content"] is JArray parts)
+            {
+                var tokens = 8;
+                for (var i = 0; i < parts.Count; i++)
+                {
+                    var part = parts[i];
+                    tokens += (string?)part["type"] == "image_url"
+                        ? 512
+                        : (int)(((string?)part["text"])?.Length / _charsPerToken ?? 0);
+                }
+
+                return tokens;
+            }
+
             return (int)(message.ToString(Formatting.None).Length / _charsPerToken);
         }
     }

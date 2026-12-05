@@ -1,5 +1,6 @@
 using System.Text;
 using Parley.Core;
+using Parley.Core.Codex;
 
 namespace Parley.ConsoleHost;
 
@@ -11,6 +12,8 @@ internal sealed class CodexConsoleHost(bool interactive, CancellationTokenSource
     public bool RecordContractText { get; init; }
     public bool ReceivedText { get; private set; }
     public int DeniedApprovals { get; private set; }
+
+    internal ConsolePlanReview Plan { get; } = new();
 
     public async ValueTask PublishAsync(SessionEvent message)
     {
@@ -30,6 +33,9 @@ internal sealed class CodexConsoleHost(bool interactive, CancellationTokenSource
             case BackendEventReceived { Event: BackendSessionStarted started }:
                 await Console.Error.WriteLineAsync($"Codex thread {started.BackendSessionId}");
                 break;
+            case BackendEventReceived { Event: CodexPlanUpdated plan }:
+                await ConsolePlanReview.PrintStepsAsync(Console.Out, plan);
+                break;
             case TurnFinished finished:
                 var code = finished.ErrorCode is null ? string.Empty : $" ({finished.ErrorCode})";
                 await Console.Out.WriteLineAsync($"\nTurn {finished.Status}{code}.");
@@ -42,18 +48,34 @@ internal sealed class CodexConsoleHost(bool interactive, CancellationTokenSource
         cancellationToken.ThrowIfCancellationRequested();
         if (!interactive || Console.IsInputRedirected)
         {
+            if (request.Call.IsPlanReview)
+            {
+                await ConsolePlanReview.PrintFinalAsync(Console.Out, request);
+            }
+
             DeniedApprovals++;
             await Console.Error.WriteLineAsync($"Denied Codex request for {request.Call.Name}.");
             return new ApprovalDecision(false);
+        }
+
+        if (request.Call.IsPlanReview)
+        {
+            var console = (Output: Console.Error, Read: (Func<CancellationToken, ValueTask<string?>>)ReadAnswerAsync);
+            return await Plan.ReviewAsync(request, console, cancellationToken);
         }
 
         await Console.Error.WriteLineAsync($"\nCodex requests {request.Call.Name}\n{request.Call.ArgumentsJson}");
         var isQuestion = request.Call.Name == "AskUserQuestion";
         var prompt = isQuestion ? "Enter an answer (empty to decline)." : "Enter yes to approve or anything else to decline.";
         await Console.Error.WriteLineAsync(prompt);
-        var read = Task.Run(Console.ReadLine, cancellationToken);
-        var answer = await read.WaitAsync(cancellationToken);
+        var answer = await ReadAnswerAsync(cancellationToken);
         var allowed = isQuestion ? !string.IsNullOrWhiteSpace(answer) : answer == "yes";
         return new ApprovalDecision(allowed, Message: isQuestion ? answer : null);
+    }
+
+    private static async ValueTask<string?> ReadAnswerAsync(CancellationToken cancellationToken)
+    {
+        var read = Task.Run(Console.ReadLine, cancellationToken);
+        return await read.WaitAsync(cancellationToken);
     }
 }

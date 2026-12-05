@@ -43,29 +43,47 @@ namespace Parley.Core.Claude
             var dispatched = false;
             try
             {
-                if (!CanReuse(request))
+                for (var attempt = 0; ; attempt++)
                 {
-                    var sameSession = IsSameSession(request.Session);
-                    var resume = request.Session.BackendSessionId ?? (sameSession ? _sessionId : null);
-                    await StopAsync().ConfigureAwait(false);
-                    _sessionId = resume;
-                    _transport = await StartAsync(request, mode, cancellationToken).ConfigureAwait(false);
-                    _context = request.Session;
-                    _mode = request.Mode;
-                    _policy = policy;
-                    await InitializeAsync(_transport, bridge, cancellationToken).ConfigureAwait(false);
-                }
+                    ClaudeTurn? turn = null;
+                    dispatched = false;
+                    try
+                    {
+                        if (!CanReuse(request))
+                        {
+                            var sameSession = IsSameSession(request.Session);
+                            var resume = attempt == 0 ? request.Session.BackendSessionId ?? (sameSession ? _sessionId : null) : null;
+                            await StopAsync().ConfigureAwait(false);
+                            _sessionId = resume;
+                            _transport = await StartAsync(request, mode, cancellationToken).ConfigureAwait(false);
+                            _context = request.Session;
+                            _mode = request.Mode;
+                            _policy = policy;
+                            await InitializeAsync(_transport, bridge, cancellationToken).ConfigureAwait(false);
+                        }
 
-                var transport = _transport!;
-                var user = ClaudeWire.UserMessage(request.Prompt, _sessionId);
-                var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge);
-                var turn = new ClaudeTurn(transport, sink, toolPolicy);
-                cancellationToken.ThrowIfCancellationRequested();
-                dispatched = true;
-                await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
-                var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
-                _sessionId = (string?)result["session_id"] ?? _sessionId;
-                ThrowIfFailed(result);
+                        var transport = _transport!;
+                        var user = ClaudeWire.UserMessage(request, _sessionId);
+                        var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge);
+                        turn = new ClaudeTurn(transport, sink, toolPolicy);
+                        cancellationToken.ThrowIfCancellationRequested();
+                        dispatched = true;
+                        await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
+                        var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
+                        _sessionId = (string?)result["session_id"] ?? _sessionId;
+                        ThrowIfFailed(result);
+                        return;
+                    }
+                    catch (AgentBackendException error) when (error.Code == ClaudeMissingSession.Code && attempt == 0 &&
+                        !cancellationToken.IsCancellationRequested && (turn?.CanReplay ?? true))
+                    {
+                        await StopAsync().ConfigureAwait(false);
+                        _sessionId = null;
+                        var notice = new BackendNotice(ClaudeMissingSession.Code,
+                            "Claude no longer has this conversation. Starting a new one; prior messages remain in Parley history.");
+                        await sink.PublishAsync(notice, cancellationToken).ConfigureAwait(false);
+                    }
+                }
             }
             catch (Exception error) when (cancellationToken.IsCancellationRequested && error is not SessionPersistenceException)
             {
@@ -111,7 +129,7 @@ namespace Parley.Core.Claude
             var running = turn.Mode == PermissionMode.FullAuto
                 ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
                 : await _processRunner.StartAsync(request, token).ConfigureAwait(false);
-            return new ClaudeTransport(running);
+            return new ClaudeTransport(running, _sessionId);
         }
 
         private List<string> BuildArguments(string mode, JObject settings, SessionToolPolicy? policy)

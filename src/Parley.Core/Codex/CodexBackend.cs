@@ -14,6 +14,7 @@ namespace Parley.Core.Codex
         private readonly CodexOptions _options;
         private readonly CodexProcess _process;
         private SessionContext? _previous;
+        private Guid? _planSession;
         private bool _disposed;
 
         public CodexBackend(IProcessRunner runner, CodexOptions options)
@@ -91,6 +92,7 @@ namespace Parley.Core.Codex
                 }
 
                 var turn = new CodexTurn(rpc, sink, policy);
+                _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -290,11 +292,11 @@ namespace Parley.Core.Codex
                 : null;
         }
 
-        private static JObject TurnParameters(TurnRequest request, string threadId, string? model)
+        private JObject TurnParameters(TurnRequest request, string threadId, string? model)
         {
             var mode = request.Mode;
             var governed = request.ToolPolicy is not null;
-            var text = new JObject { ["type"] = "text", ["text"] = request.Prompt, ["text_elements"] = new JArray() };
+            var input = TurnInput(request);
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
             if (!governed && mode == PermissionMode.AcceptEdits)
             {
@@ -307,7 +309,7 @@ namespace Parley.Core.Codex
             var parameters = new JObject
             {
                 ["threadId"] = threadId,
-                ["input"] = new JArray(text),
+                ["input"] = input,
                 ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
                 ["sandboxPolicy"] = sandbox
@@ -317,7 +319,7 @@ namespace Parley.Core.Codex
                 parameters["environments"] = new JArray();
             }
 
-            if (mode == PermissionMode.Plan)
+            if (mode == PermissionMode.Plan || _planSession == request.Session.Id)
             {
                 if (string.IsNullOrWhiteSpace(model))
                 {
@@ -325,10 +327,29 @@ namespace Parley.Core.Codex
                 }
 
                 var settings = new JObject { ["model"] = model, ["reasoning_effort"] = null, ["developer_instructions"] = null };
-                parameters["collaborationMode"] = new JObject { ["mode"] = "plan", ["settings"] = settings };
+                var collaboration = mode == PermissionMode.Plan ? "plan" : "default";
+                parameters["collaborationMode"] = new JObject { ["mode"] = collaboration, ["settings"] = settings };
             }
 
             return parameters;
+        }
+
+        private static JArray TurnInput(TurnRequest request)
+        {
+            var input = new JArray();
+            if (request.Prompt.Length != 0 || request.Images.Count == 0)
+            {
+                var text = new JObject { ["type"] = "text", ["text"] = request.Prompt, ["text_elements"] = new JArray() };
+                input.Add(text);
+            }
+
+            for (var i = 0; i < request.Images.Count; i++)
+            {
+                var image = new JObject { ["type"] = "image", ["url"] = request.Images[i].ToDataUrl() };
+                input.Add(image);
+            }
+
+            return input;
         }
 
         private static string ApprovalPolicy(PermissionMode mode, bool governed)

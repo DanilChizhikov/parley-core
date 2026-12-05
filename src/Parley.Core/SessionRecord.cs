@@ -11,6 +11,9 @@ namespace Parley.Core
         [JsonProperty("prompt")]
         public string? Prompt { get; init; }
 
+        [JsonProperty("imageCount")]
+        public int? ImageCount { get; init; }
+
         [JsonProperty("mode")]
         public string? Mode { get; init; }
 

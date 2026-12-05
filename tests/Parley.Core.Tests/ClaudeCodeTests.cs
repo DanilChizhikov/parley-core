@@ -12,6 +12,68 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    [DataRow("result", true, null)]
+    [DataRow("stderr", true, null)]
+    [DataRow("progress", false, "claude_session_not_found")]
+    [DataRow("unrelated", false, "claude_turn_failed")]
+    public async Task RestartsOnlyAnUnstartedMissingConversation(string failure, bool recovers, string? code)
+    {
+        const string staleId = "22222222-2222-4222-8222-222222222222";
+        const string newId = "33333333-3333-4333-8333-333333333333";
+        var diagnostic = $"No conversation found with session ID: {staleId}";
+        var stderr = failure == "stderr" ? diagnostic : null;
+        var lost = new RecoveryProcess(stderr, output =>
+        {
+            if (failure == "progress")
+            {
+                output.Send("""{"type":"assistant","message":{"content":[{"type":"text","text":"Started."}]}}""");
+            }
+
+            var message = failure == "unrelated" ? "Unrelated failure" : diagnostic;
+            var detail = new JArray(message);
+            var result = new JObject { ["type"] = "result", ["is_error"] = true, ["errors"] = detail };
+            output.Send(result.ToString(Newtonsoft.Json.Formatting.None));
+        });
+        var recovered = new RecoveryProcess(null, output =>
+        {
+            var result = new JObject { ["type"] = "result", ["subtype"] = "success", ["session_id"] = newId, ["result"] = "done" };
+            output.Send(result.ToString(Newtonsoft.Json.Formatting.None));
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        var first = ValueTask.FromResult<IRunningProcess>(lost);
+        var second = ValueTask.FromResult<IRunningProcess>(recovered);
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(first, second);
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project", staleId);
+        var image = new TurnImage("image/png", "hello"u8.ToArray());
+        var request = new TurnRequest(string.Empty, context) { Images = [image] };
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(recovers ? TurnStatus.Completed : TurnStatus.Failed, finished.Status);
+        Assert.AreEqual(code, finished.ErrorCode);
+        Assert.AreEqual(1, host.Events.OfType<TurnFinished>().Count());
+        var requests = runner.ReceivedCalls().Select(call => (ProcessRequest)call.GetArguments()[0]!).ToArray();
+        Assert.AreEqual(recovers ? 2 : 1, requests.Length);
+        Assert.IsTrue(requests[0].Arguments.Contains("--resume=" + staleId));
+        if (recovers)
+        {
+            Assert.IsFalse(requests[1].Arguments.Any(argument => argument.StartsWith("--resume=", StringComparison.Ordinal)));
+            var content = (JArray)recovered.UserMessages.Single()["message"]!["content"]!;
+            Assert.AreEqual(1, content.Count);
+            Assert.AreEqual("image/png", (string?)content[0]["source"]!["media_type"]);
+            Assert.AreEqual("aGVsbG8=", (string?)content[0]["source"]!["data"]);
+            var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+            Assert.AreEqual(newId, events.OfType<BackendSessionStarted>().Single().BackendSessionId);
+            Assert.AreEqual("claude_session_not_found", events.OfType<BackendNotice>().Single().Code);
+        }
+    }
+
+    [TestMethod]
     public async Task ReplaysTextAndApprovalAndKeepsProcessForNextTurn()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -434,6 +496,51 @@ public sealed class ClaudeCodeTests
                 _output.Send(_fixture[i]);
             }
         }
+    }
+
+    private sealed class RecoveryProcess : IRunningProcess
+    {
+        private readonly ReplayOutput _output = new();
+
+        public Stream StandardInput { get; }
+        public Stream StandardOutput => _output;
+        public Stream StandardError { get; }
+        public List<JObject> UserMessages { get; } = [];
+
+        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser)
+        {
+            StandardError = new MemoryStream(Encoding.UTF8.GetBytes(stderr ?? string.Empty));
+            StandardInput = new ReplayInput(command =>
+            {
+                if ((string?)command["request"]?["subtype"] == "initialize")
+                {
+                    if (stderr is not null)
+                    {
+                        _output.Complete();
+                        return;
+                    }
+
+                    var response = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] };
+                    var message = new JObject { ["type"] = "control_response", ["response"] = response };
+                    _output.Send(message.ToString(Newtonsoft.Json.Formatting.None));
+                }
+                else if ((string?)command["type"] == "user")
+                {
+                    UserMessages.Add(command);
+                    onUser(_output);
+                }
+            });
+        }
+
+        public ValueTask<int> WaitForExitAsync(CancellationToken cancellationToken) => ValueTask.FromResult(0);
+
+        public ValueTask TerminateAsync(CancellationToken cancellationToken)
+        {
+            _output.Complete();
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask DisposeAsync() => TerminateAsync(CancellationToken.None);
     }
 
     private sealed class ReplayInput(Action<JObject> receive) : MemoryStream

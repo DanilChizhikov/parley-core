@@ -15,6 +15,9 @@ namespace Parley.Core.Claude
         private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
+
+        internal bool CanReplay { get; private set; } = true;
+
         private Task _mapped = Task.CompletedTask;
         private bool _rateLimited;
 
@@ -38,6 +41,7 @@ namespace Parley.Core.Claude
                     switch ((string?)message["type"])
                     {
                         case "control_request" when (string?)message["request_id"] is { } id:
+                            CanReplay = false;
                             StartControl(id, message, token);
                             break;
                         case "control_cancel_request" when (string?)message["request_id"] is { } cancelled:
@@ -66,6 +70,10 @@ namespace Parley.Core.Claude
                             break;
                         case "rate_limit_event":
                             _rateLimited = (string?)message["rate_limit_info"]?["status"] == "rejected";
+                            _mapped = MapAfterAsync(_mapped, message, token);
+                            break;
+                        case "assistant" or "user" or "stream_event":
+                            CanReplay = false;
                             _mapped = MapAfterAsync(_mapped, message, token);
                             break;
                         default:

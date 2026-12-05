@@ -59,15 +59,25 @@ namespace Parley.Core.Skills
                 }
 
                 var key = line.Substring(0, colon).TrimEnd();
+                var inline = line.Substring(colon + 1).Trim();
                 var next = i + 1;
+                var known = key is "name" or "description" or "argument-hint";
+                if (!known && inline.StartsWith("[", StringComparison.Ordinal))
+                {
+                    next = SkipFlowSequence(inline, lines, (next, end));
+                    if (next < 0)
+                    {
+                        return null;
+                    }
+                }
+
                 while (next < end && IsContinuation(lines[next]))
                 {
                     next++;
                 }
 
-                if (key is "name" or "description" or "argument-hint")
+                if (known)
                 {
-                    var inline = line.Substring(colon + 1).Trim();
                     var value = ReadScalar(inline, lines, (i + 1, next));
                     if (value is null || fields.ContainsKey(key))
                     {
@@ -86,6 +96,62 @@ namespace Parley.Core.Skills
         private static bool IsContinuation(string line) =>
             line.Length == 0 || char.IsWhiteSpace(line[0]) || line.StartsWith("#", StringComparison.Ordinal) ||
             line.StartsWith("- ", StringComparison.Ordinal);
+
+        private static int SkipFlowSequence(string inline, string[] lines, (int Start, int End) range)
+        {
+            var depth = 0;
+            var quote = '\0';
+            var line = inline;
+            for (var next = range.Start; ; next++)
+            {
+                for (var i = 0; i < line.Length; i++)
+                {
+                    var character = line[i];
+                    if (quote != '\0')
+                    {
+                        if (character == '\\' && quote == '"')
+                        {
+                            i++;
+                        }
+                        else if (character == '\'' && quote == '\'' && i + 1 < line.Length && line[i + 1] == '\'')
+                        {
+                            i++;
+                        }
+                        else if (character == quote)
+                        {
+                            quote = '\0';
+                        }
+
+                        continue;
+                    }
+
+                    if (character == '#' && (i == 0 || char.IsWhiteSpace(line[i - 1])))
+                    {
+                        break;
+                    }
+
+                    if (character is '\'' or '"' && (i == 0 || line[i - 1] is '[' or ',' || char.IsWhiteSpace(line[i - 1])))
+                    {
+                        quote = character;
+                    }
+                    else if (character == '[')
+                    {
+                        depth++;
+                    }
+                    else if (character == ']' && --depth == 0)
+                    {
+                        return next;
+                    }
+                }
+
+                if (next == range.End)
+                {
+                    return -1;
+                }
+
+                line = lines[next];
+            }
+        }
 
         private static string? ReadScalar(string inline, string[] lines, (int Start, int End) range)
         {

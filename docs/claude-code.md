@@ -10,6 +10,8 @@ dotnet run --project src/Parley.Console -- run claude --resume SESSION_ID "Conti
 
 The adapter maps manual, accept-edits and plan to Claude's native modes. The console declines approval requests. Claude's native modes still govern tools that do not require an approval. Use Ctrl+C to interrupt the active turn. The adapter closes the native process and settles outstanding approvals before the turn finishes.
 
+If Claude reports that the requested conversation is missing, Parley can open a fresh native conversation and retry once. It does this before the original turn has produced model output or started tool work. The host receives a notice, and any saved Parley history remains available. When replay is unsafe, the turn fails with `claude_session_not_found`.
+
 ## Authentication
 
 The default profile uses the native CLI sign-in. Run `run claude login` with `--auth subscription`, `--auth console` or `--auth sso` to select the native browser flow, optionally with `--email`. To inspect or end native sign-in, use `run claude status` or `run claude logout`. Use `--config-dir` to select a separate native CLI profile directory.

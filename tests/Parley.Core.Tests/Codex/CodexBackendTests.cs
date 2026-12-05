@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NSubstitute;
+using Parley.ConsoleHost;
 using Parley.Core.Codex;
 
 namespace Parley.Core.Tests;
@@ -8,6 +9,92 @@ namespace Parley.Core.Tests;
 [TestClass]
 public sealed class CodexBackendTests
 {
+    [TestMethod]
+    [DataRow("yes", "default", "Implement the plan.")]
+    [DataRow("Include tests", "plan", "Include tests")]
+    [DataRow("no", null, null)]
+    [DataRow(null, null, null)]
+    public async Task ConsoleContinuesReviewedPlanInTheSameThread(string? answer, string? nextMode, string? nextPrompt)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var first = new CodexReplay();
+        var next = new CodexReplay();
+        var runner = Substitute.For<IProcessRunner>();
+        var initial = ValueTask.FromResult<IRunningProcess>(first);
+        var followUp = ValueTask.FromResult<IRunningProcess>(next);
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(initial, followUp);
+        using var input = answer is null ? null : new StringReader(answer);
+        using var output = new StringWriter();
+        var host = new ReferenceHost(output, false, input);
+        var options = new CodexOptions();
+        var backend = new CodexBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var image = new TurnImage("image/png", "hello"u8.ToArray());
+        var request = Turn() with { Mode = PermissionMode.Plan, Prompt = string.Empty, Images = [image] };
+        var lines = CodexReplay.Load("turn");
+        var running = host.Plan.RunAsync(session, request, token);
+        await OpenThreadAsync(first, lines, token);
+        var start = await ExpectMethodAsync(first, "turn/start", token);
+        var items = start["params"]!["input"]!.AsArray();
+        Assert.AreEqual(1, items.Count);
+        Assert.AreEqual("image", items[0]!["type"]!.GetValue<string>());
+        Assert.AreEqual("data:image/png;base64,aGVsbG8=", items[0]!["url"]!.GetValue<string>());
+        Assert.AreEqual("plan", start["params"]!["collaborationMode"]!["mode"]!.GetValue<string>());
+        SendPlan(first, lines);
+
+        if (nextMode is not null)
+        {
+            var replay = new OpeningReplay(next, lines);
+            await OpenThreadAsync(replay, token, resume: true);
+            var continuation = await ExpectMethodAsync(next, "turn/start", token);
+            var parameters = continuation["params"]!;
+            Assert.AreEqual("thread-example", parameters["threadId"]!.GetValue<string>());
+            Assert.AreEqual(nextMode, parameters["collaborationMode"]!["mode"]!.GetValue<string>());
+            Assert.AreEqual(nextPrompt, parameters["input"]![0]!["text"]!.GetValue<string>());
+            next.Send(lines[6]);
+            next.Send(lines[15]);
+        }
+
+        var finished = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        Assert.AreEqual(nextMode is null ? 1 : 2, runner.ReceivedCalls().Count());
+        var transcript = output.ToString();
+        StringAssert.Contains(transcript, "[pending] Inspect the project");
+        StringAssert.Contains(transcript, "[completed] Inspect the project");
+        StringAssert.Contains(transcript, "# Final plan");
+        Assert.IsFalse(first.HasPendingRequest());
+    }
+
+    [TestMethod]
+    public async Task CancelSettlesPlanReviewWithoutSendingANativeApproval()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var request = Turn() with { Mode = PermissionMode.Plan };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, cancellation.Token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        SendPlan(process, lines);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+
+        cancellation.Cancel();
+        var result = await running.WaitAsync(token);
+
+        Assert.AreEqual(TurnStatus.Cancelled, result.Status);
+        var approval = host.Events.OfType<ApprovalRequested>().Single();
+        Assert.IsTrue(approval.Call.IsPlanReview);
+        Assert.AreEqual("ExitPlanMode", approval.Call.Name);
+        StringAssert.Contains(approval.Call.ArgumentsJson, "# Final plan");
+        Assert.AreEqual(ApprovalOutcome.Cancelled, host.Events.OfType<ApprovalSettled>().Single().Outcome);
+        Assert.IsFalse(process.HasPendingRequest());
+    }
+
     [TestMethod]
     [DataRow(false, null, "decline")]
     [DataRow(true, null, "accept")]
@@ -311,6 +398,21 @@ public sealed class CodexBackendTests
     {
         var replay = new OpeningReplay(process, lines);
         await OpenThreadAsync(replay, token, resume: false);
+    }
+
+    private static void SendPlan(CodexReplay process, string[] lines)
+    {
+        process.Send(lines[6]);
+        process.Send("""
+            {"method":"turn/plan/updated","params":{"threadId":"thread-example","turnId":"turn-example","plan":[{"step":"Inspect the project","status":"pending"}]}}
+            """);
+        process.Send("""
+            {"method":"turn/plan/updated","params":{"threadId":"thread-example","turnId":"turn-example","plan":[{"step":"Inspect the project","status":"completed"}]}}
+            """);
+        process.Send("""
+            {"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"plan-example","type":"plan","text":"# Final plan"}}}
+            """);
+        process.Send(lines[15]);
     }
 
     private static async Task OpenThreadAsync(OpeningReplay replay, CancellationToken token, bool resume)

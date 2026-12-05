@@ -13,14 +13,19 @@ namespace Parley.Core.Claude
         private readonly IRunningProcess _process;
         private readonly StreamReader _reader;
         private readonly Task _drainError;
+        private readonly string? _resumeSession;
         private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1);
         private Task<string?>? _reading;
+        private bool _missingSession;
 
-        internal ClaudeTransport(IRunningProcess process)
+        internal ClaudeTransport(IRunningProcess process, string? resumeSession)
         {
             _process = process;
+            _resumeSession = string.IsNullOrWhiteSpace(resumeSession) ? null : resumeSession;
             _reader = new StreamReader(process.StandardOutput, Encoding.UTF8);
-            _drainError = process.StandardError.CopyToAsync(Stream.Null);
+            _drainError = _resumeSession is null
+                ? process.StandardError.CopyToAsync(Stream.Null)
+                : ReadDiagnosticsAsync(process.StandardError, _resumeSession);
         }
 
         internal async Task WriteAsync(JObject message, CancellationToken token)
@@ -49,6 +54,17 @@ namespace Parley.Core.Claude
                 _reading = null;
                 if (line is null)
                 {
+                    if (_resumeSession is not null)
+                    {
+                        var grace = Task.Delay(TimeSpan.FromMilliseconds(200), token);
+                        await Task.WhenAny(_drainError, grace).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        if (Volatile.Read(ref _missingSession))
+                        {
+                            throw ClaudeMissingSession.Error();
+                        }
+                    }
+
                     throw new AgentBackendException("claude_process_exited", "Claude exited before the turn completed.");
                 }
 
@@ -59,6 +75,11 @@ namespace Parley.Core.Claude
                         var message = JObject.Parse(line);
                         if (message["type"]?.Type == JTokenType.String)
                         {
+                            if (_resumeSession is not null && ClaudeMissingSession.MatchesResult(message, _resumeSession))
+                            {
+                                throw ClaudeMissingSession.Error();
+                            }
+
                             return message;
                         }
                     }
@@ -66,6 +87,40 @@ namespace Parley.Core.Claude
                     {
                     }
                 }
+            }
+        }
+
+        private async Task ReadDiagnosticsAsync(Stream stream, string sessionId)
+        {
+            const int maxLine = 2048;
+            using var reader = new StreamReader(stream, Encoding.UTF8, true, 1024, leaveOpen: true);
+            var line = new StringBuilder();
+            var buffer = new char[1024];
+            int count;
+            while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+            {
+                for (var i = 0; i < count; i++)
+                {
+                    if (buffer[i] == '\n')
+                    {
+                        CheckDiagnostic(line, sessionId);
+                        line.Clear();
+                    }
+                    else if (line.Length < maxLine)
+                    {
+                        line.Append(buffer[i]);
+                    }
+                }
+            }
+
+            CheckDiagnostic(line, sessionId);
+        }
+
+        private void CheckDiagnostic(StringBuilder line, string sessionId)
+        {
+            if (line.Length > 0 && !Volatile.Read(ref _missingSession) && ClaudeMissingSession.MatchesDiagnostic(line.ToString(), sessionId))
+            {
+                Volatile.Write(ref _missingSession, true);
             }
         }
 

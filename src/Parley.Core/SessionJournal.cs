@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,6 +31,7 @@ namespace Parley.Core
             var record = new SessionRecord("turn_started", started.TurnId)
             {
                 Prompt = request.Prompt,
+                ImageCount = request.Images.Count > 0 ? request.Images.Count : null,
                 Mode = request.Mode.ToString()
             };
             return PublishAsync(started, record);
@@ -53,6 +55,16 @@ namespace Parley.Core
             ThrowIfFailed();
             var committed = started with { IsPending = false };
             var record = BackendSession(committed, turnId);
+            return AppendAsync(record);
+        }
+
+        internal IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(CancellationToken cancellationToken) =>
+            _binding.Store.ReadHistoryAsync(_binding.Metadata.Id, cancellationToken: cancellationToken);
+
+        internal ValueTask CommitOpenAiRoundAsync(Guid turnId, string messages)
+        {
+            ThrowIfFailed();
+            var record = new SessionRecord("openai_round", turnId) { Result = messages };
             return AppendAsync(record);
         }
 
