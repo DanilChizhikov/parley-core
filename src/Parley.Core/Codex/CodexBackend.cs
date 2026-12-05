@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -9,6 +11,7 @@ namespace Parley.Core.Codex
     public sealed class CodexBackend : IAgentBackend
     {
         public const string GovernedCapability = CodexGovernance.Capability;
+        public const string NativeToolPolicyCapability = "codex-native-tool-policy-v1";
 
         private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(30);
         private readonly CodexOptions _options;
@@ -31,13 +34,34 @@ namespace Parley.Core.Codex
             }
 
             var policy = request.ToolPolicy;
+            var nativePolicy = _options.UseNativeToolPolicy;
+            var legacy = nativePolicy && policy?.UseLegacyPermissionModes == true &&
+                request.Mode is PermissionMode.DontAsk or PermissionMode.BypassPermissions;
             if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan) &&
-                (request.Mode != PermissionMode.FullAuto || policy is null))
+                !legacy && (request.Mode != PermissionMode.FullAuto || policy is null || nativePolicy))
             {
                 throw new AgentBackendException("codex_permission_mode_unsupported", "Codex cannot use this permission mode.");
             }
 
-            var runner = policy is null ? null : RequireGovernedRunner(sink);
+            if (nativePolicy)
+            {
+                if (policy is null || sink is not TurnSink { IsPersistent: true } ||
+                    !HasNativeToolPolicy(policy.Access.Metadata) || CodexGovernance.IsMarked(policy.Access.Metadata))
+                {
+                    throw new AgentBackendException("codex_native_policy_required", "Use the native policy with its leased Codex session.");
+                }
+
+                await policy.ValidateTurnAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+
+            var fork = request.Session.ForkBackendSessionId;
+            if (fork is not null && (string.IsNullOrWhiteSpace(fork) || request.Session.BackendSessionId is not null ||
+                (policy is not null && !nativePolicy) || _previous?.Id == request.Session.Id))
+            {
+                throw new AgentBackendException("codex_fork_invalid", "A native fork requires a source thread and a new session.");
+            }
+
+            var runner = policy is null || nativePolicy ? null : RequireGovernedRunner(sink);
             await using var runtime = policy is not null && runner is ILeasedGovernedCodexRunner leased
                 ? await AcquireRuntimeAsync(leased, request, cancellationToken).ConfigureAwait(false)
                 : null;
@@ -55,6 +79,11 @@ namespace Parley.Core.Codex
                 if (string.IsNullOrWhiteSpace(threadId))
                 {
                     throw new AgentBackendException("codex_protocol_error", "Codex returned an invalid thread identifier.");
+                }
+
+                if (fork is not null && string.Equals(threadId, fork, StringComparison.Ordinal))
+                {
+                    throw new AgentBackendException("codex_fork_failed", "Codex returned the source thread for a fork.");
                 }
 
                 BackendSessionStarted started;
@@ -83,7 +112,7 @@ namespace Parley.Core.Codex
                 }
 
                 var model = _options.Model ?? (string?)response["model"];
-                var parameters = TurnParameters(request, threadId!, model);
+                var parameters = TurnParameters(request, (threadId!, model, governance is not null));
                 if (started.IsPending)
                 {
                     var persistentSink = (TurnSink)sink;
@@ -91,11 +120,96 @@ namespace Parley.Core.Codex
                     await policy!.Access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
                 }
 
-                var turn = new CodexTurn(rpc, sink, policy);
+                var execution = (policy, governance is not null);
+                var turn = new CodexTurn(rpc, sink, execution);
                 _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
         }
+
+        public async Task<BackendModelCatalog> ReadModelsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(StartupTimeout);
+            await using var rpc = await _process.OpenAsync((workingDirectory, null), deadline.Token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, null, deadline.Token).ConfigureAwait(false);
+            var models = new List<BackendModel>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var efforts = new List<string>();
+            string? cursor = null;
+            for (var page = 0; page < 20; page++)
+            {
+                var parameters = new JObject();
+                if (cursor is not null)
+                {
+                    parameters["cursor"] = cursor;
+                }
+
+                var request = new RpcRequest("model/list", parameters, "codex_models_unavailable");
+                var result = await RequestAsync(rpc, request, deadline.Token).ConfigureAwait(false);
+                AddModels(result["data"] as JArray, (models, seen, efforts));
+                cursor = (string?)result["nextCursor"];
+                if (string.IsNullOrEmpty(cursor))
+                {
+                    break;
+                }
+            }
+
+            return new BackendModelCatalog(models, efforts);
+        }
+
+        public async Task<PlanLimitsReported?> ReadPlanLimitsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_options.ApiKey is not null)
+            {
+                return new PlanLimitsReported(null, null, Unavailable: true);
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(StartupTimeout);
+            await using var rpc = await _process.OpenAsync((workingDirectory, null), deadline.Token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, null, deadline.Token).ConfigureAwait(false);
+            var parameters = new JObject();
+            var request = new RpcRequest(CodexPlanLimits.ReadMethod, parameters, "codex_plan_limits_unavailable");
+            var response = await RequestAsync(rpc, request, deadline.Token).ConfigureAwait(false);
+            return CodexPlanLimits.Parse(response);
+        }
+
+        private static void AddModels(JArray? items,
+            (List<BackendModel> Models, HashSet<string> Seen, List<string> Efforts) catalog)
+        {
+            if (items is null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i] is not JObject item || (bool?)item["hidden"] == true ||
+                    (string?)item["model"] is not { Length: > 0 } id || !catalog.Seen.Add(id))
+                {
+                    continue;
+                }
+
+                var model = new BackendModel(id, (string?)item["displayName"] ?? id, (string?)item["description"]);
+                catalog.Models.Add(model);
+                if (item["supportedReasoningEfforts"] is JArray efforts)
+                {
+                    for (var j = 0; j < efforts.Count; j++)
+                    {
+                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort &&
+                            !catalog.Efforts.Contains(effort))
+                        {
+                            catalog.Efforts.Add(effort);
+                        }
+                    }
+                }
+            }
+        }
+
+        internal static bool HasNativeToolPolicy(SessionMetadata metadata) =>
+            metadata.Capabilities.Features.Contains(NativeToolPolicyCapability, StringComparer.Ordinal);
 
         public async ValueTask DisposeAsync()
         {
@@ -197,21 +311,12 @@ namespace Parley.Core.Codex
 
         private async Task<JObject> InitializeAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, CancellationToken token)
         {
-            var initialize = new JObject
-            {
-                ["clientInfo"] = new JObject { ["name"] = "parley", ["title"] = "Parley", ["version"] = "0.1.0" },
-                ["capabilities"] = new JObject { ["experimentalApi"] = true }
-            };
-            var initialization = new RpcRequest("initialize", initialize, "codex_initialize_failed");
-            var result = await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
-            turn.Governance?.VerifyInitialization(result);
-            var initialized = new JObject { ["method"] = "initialized" };
-            await rpc.SendAsync(initialized, token).ConfigureAwait(false);
-            await CheckAccountAsync(rpc, token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, turn.Governance, token).ConfigureAwait(false);
 
             var request = turn.Request;
             var governed = turn.Governance is not null;
-            var threadId = governed ? turn.Governance!.ThreadId : ResumeThread(request.Session);
+            var fork = request.Session.ForkBackendSessionId;
+            var threadId = governed ? turn.Governance!.ThreadId : fork ?? ResumeThread(request.Session);
             var mode = request.Mode;
             var directory = governed && _process.GovernedRunner is ILeasedGovernedCodexRunner
                 ? request.ToolPolicy!.Paths.CanonicalDirectory(request.Session.WorkingDirectory)
@@ -221,11 +326,16 @@ namespace Parley.Core.Codex
                 ["cwd"] = directory,
                 ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
-                ["sandbox"] = !governed && mode == PermissionMode.AcceptEdits ? "workspace-write" : "read-only"
+                ["sandbox"] = SandboxMode(mode, governed)
             };
             if (!string.IsNullOrWhiteSpace(_options.Model))
             {
                 parameters["model"] = _options.Model;
+            }
+
+            if (!governed && _options.DeveloperInstructions is { } instructions)
+            {
+                parameters["developerInstructions"] = instructions;
             }
 
             if (threadId is not null)
@@ -240,11 +350,34 @@ namespace Parley.Core.Codex
                 parameters["environments"] = new JArray();
                 parameters["dynamicTools"] = governance.DynamicTools.DeepClone();
             }
+            else if (_options.UseNativeToolPolicy)
+            {
+                var tools = request.ToolPolicy!.Registry.Tools.Select(CodexGovernance.DeclareTool);
+                parameters["dynamicTools"] = new JArray(tools);
+            }
 
-            var thread = threadId is null
-                ? new RpcRequest("thread/start", parameters, "codex_thread_start_failed")
-                : new RpcRequest("thread/resume", parameters, "codex_resume_failed");
+            var thread = (threadId, fork) switch
+            {
+                (null, _) => new RpcRequest("thread/start", parameters, "codex_thread_start_failed"),
+                (_, null) => new RpcRequest("thread/resume", parameters, "codex_resume_failed"),
+                _ => new RpcRequest("thread/fork", parameters, "codex_fork_failed")
+            };
             return await RequestAsync(rpc, thread, token).ConfigureAwait(false);
+        }
+
+        private async Task InitializeConnectionAsync(CodexRpc rpc, CodexGovernance? governance, CancellationToken token)
+        {
+            var initialize = new JObject
+            {
+                ["clientInfo"] = new JObject { ["name"] = "parley", ["title"] = "Parley", ["version"] = "0.1.0" },
+                ["capabilities"] = new JObject { ["experimentalApi"] = true }
+            };
+            var initialization = new RpcRequest("initialize", initialize, "codex_initialize_failed");
+            var result = await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
+            governance?.VerifyInitialization(result);
+            var initialized = new JObject { ["method"] = "initialized" };
+            await rpc.SendAsync(initialized, token).ConfigureAwait(false);
+            await CheckAccountAsync(rpc, token).ConfigureAwait(false);
         }
 
         private async Task CheckAccountAsync(CodexRpc rpc, CancellationToken token)
@@ -292,10 +425,10 @@ namespace Parley.Core.Codex
                 : null;
         }
 
-        private JObject TurnParameters(TurnRequest request, string threadId, string? model)
+        private JObject TurnParameters(TurnRequest request, (string ThreadId, string? Model, bool Governed) thread)
         {
             var mode = request.Mode;
-            var governed = request.ToolPolicy is not null;
+            var governed = thread.Governed;
             var input = TurnInput(request);
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
             if (!governed && mode == PermissionMode.AcceptEdits)
@@ -305,10 +438,14 @@ namespace Parley.Core.Codex
                 sandbox["excludeTmpdirEnvVar"] = true;
                 sandbox["excludeSlashTmp"] = true;
             }
+            else if (!governed && mode == PermissionMode.BypassPermissions)
+            {
+                sandbox = new JObject { ["type"] = "dangerFullAccess" };
+            }
 
             var parameters = new JObject
             {
-                ["threadId"] = threadId,
+                ["threadId"] = thread.ThreadId,
                 ["input"] = input,
                 ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
@@ -319,14 +456,24 @@ namespace Parley.Core.Codex
                 parameters["environments"] = new JArray();
             }
 
+            if (!string.IsNullOrWhiteSpace(_options.ReasoningEffort))
+            {
+                parameters["effort"] = _options.ReasoningEffort;
+            }
+
             if (mode == PermissionMode.Plan || _planSession == request.Session.Id)
             {
-                if (string.IsNullOrWhiteSpace(model))
+                if (string.IsNullOrWhiteSpace(thread.Model))
                 {
                     throw new AgentBackendException("codex_plan_model_unavailable", "Codex did not resolve a model for plan mode.");
                 }
 
-                var settings = new JObject { ["model"] = model, ["reasoning_effort"] = null, ["developer_instructions"] = null };
+                var settings = new JObject
+                {
+                    ["model"] = thread.Model,
+                    ["reasoning_effort"] = _options.ReasoningEffort,
+                    ["developer_instructions"] = governed ? null : _options.DeveloperInstructions
+                };
                 var collaboration = mode == PermissionMode.Plan ? "plan" : "default";
                 parameters["collaborationMode"] = new JObject { ["mode"] = collaboration, ["settings"] = settings };
             }
@@ -354,8 +501,16 @@ namespace Parley.Core.Codex
 
         private static string ApprovalPolicy(PermissionMode mode, bool governed)
         {
-            return governed || mode == PermissionMode.Plan ? "never" : "on-request";
+            return governed || mode is PermissionMode.Plan or PermissionMode.DontAsk or PermissionMode.BypassPermissions
+                ? "never" : "on-request";
         }
+
+        private static string SandboxMode(PermissionMode mode, bool governed) => (mode, governed) switch
+        {
+            (PermissionMode.AcceptEdits, false) => "workspace-write",
+            (PermissionMode.BypassPermissions, false) => "danger-full-access",
+            _ => "read-only"
+        };
 
         private static AgentBackendException StartupTimedOut()
         {

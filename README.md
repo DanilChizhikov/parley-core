@@ -31,7 +31,7 @@ The console prints `Echo: Hello, Parley`, declines the example tool request, and
 ## Features
 
 - Stream replies and tool events from Claude Code, Codex, or an OpenAI-compatible Chat Completions endpoint.
-- Keep project-scoped conversation history in JSONL with one active writer per project.
+- Keep project-scoped conversation history in JSONL with one active writer per project by default. Embedded hosts can opt into one writer per session.
 - Route tool calls through a registry and permission policy, with approval decisions supplied by the host.
 - Track turn status, set timeouts, and cancel active turns.
 - Expose MCP tools over stdio or Streamable HTTP and load Markdown skills from global and project directories.
@@ -105,6 +105,13 @@ static async Task<TurnFinished> RunAsync(
 ```
 
 This example keeps the session in memory. To persist turns in your host, create a session binding as described in the [session storage guide](docs/session-storage.md).
+
+### Unity host integration in 0.5.1
+
+- Set `SessionCreateRequest.UseSessionScopedLease` for new conversations that should run in parallel within the same project. Each session has its own write ownership and execution lock. Use `FileSessionStore.ImportAsync` with session metadata and history records to migrate an existing transcript. Upgrade readers before using session-scoped metadata.
+- Use `ReadModelsAsync` to populate model selection from the native Claude Code or Codex profile. Set `SessionContext.ForkBackendSessionId` on the first turn of a fork, then keep the new ID from `BackendSessionStarted` for resume. The [API compatibility guide](docs/api-compatibility.md) covers native Codex setup and host tool permissions.
+- Handle `UsageReported` for token counts, including cache and reasoning details when the backend supplies them. Handle `ContextUsageReported` for used tokens and window size. Set `ClaudeOptions.ReportContextUsage` to request Claude's context summary. Codex reports context usage when it provides a window size, and the OpenAI-compatible adapter reports an estimate.
+- Handle `PlanLimitsReported` for Claude Code and Codex usage percentages and reset times when available. Call `ReadPlanLimitsAsync` on either adapter to query the profile separately from a turn.
 
 ## Development
 

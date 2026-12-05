@@ -47,7 +47,14 @@ namespace Parley.Core.Claude
                     AddResult(message, events);
                     break;
                 case "rate_limit_event":
-                    var notice = ClaudeRateLimits.Parse(message["rate_limit_info"] as JObject);
+                    var rateLimitInfo = message["rate_limit_info"] as JObject;
+                    var limits = ClaudeRateLimits.ReadEvent(rateLimitInfo);
+                    if (limits is not null)
+                    {
+                        events.Add(limits);
+                    }
+
+                    var notice = ClaudeRateLimits.Parse(rateLimitInfo);
                     if (notice is not null)
                     {
                         events.Add(notice);
@@ -224,7 +231,12 @@ namespace Parley.Core.Claude
             {
                 var input = (long?)usage["input_tokens"] ?? 0;
                 var output = (long?)usage["output_tokens"] ?? 0;
-                var report = new UsageReported(input, output);
+                var report = new UsageReported(input, output)
+                {
+                    CacheReadTokens = (long?)usage["cache_read_input_tokens"] ?? 0,
+                    CacheWriteTokens = (long?)usage["cache_creation_input_tokens"] ?? 0,
+                    ReasoningTokens = (long?)usage["output_tokens_details"]?["thinking_tokens"] ?? 0
+                };
                 events.Add(report);
             }
         }

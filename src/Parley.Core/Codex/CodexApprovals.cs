@@ -17,7 +17,8 @@ namespace Parley.Core.Codex
 
         public static bool CanApprove(string method, PermissionMode mode, bool governed)
         {
-            return method == Input || (!governed && mode != PermissionMode.Plan);
+            return (method == Input && mode != PermissionMode.DontAsk) ||
+                (!governed && mode is PermissionMode.Manual or PermissionMode.AcceptEdits);
         }
 
         public static ToolCall ToCall(JObject message, JObject parameters, JObject? item)

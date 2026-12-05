@@ -29,6 +29,13 @@ namespace Parley.Core.Codex
 
         public async Task PublishAsync(string method, JObject parameters, CancellationToken token)
         {
+            if (method == "thread/tokenUsage/updated")
+            {
+                var usage = parameters["tokenUsage"] as JObject;
+                await PublishUsageAsync(usage, token).ConfigureAwait(false);
+                return;
+            }
+
             BackendEvent? message = method switch
             {
                 "item/agentMessage/delta" => Text(parameters),
@@ -38,8 +45,7 @@ namespace Parley.Core.Codex
                 "item/completed" => Complete(parameters["item"] as JObject),
                 "turn/plan/updated" => PlanUpdated(parameters),
                 "item/commandExecution/outputDelta" or "item/fileChange/outputDelta" => null,
-                "thread/tokenUsage/updated" => Usage(parameters["tokenUsage"] as JObject),
-                "account/rateLimits/updated" => RateLimits(parameters["rateLimits"] as JObject),
+                CodexPlanLimits.UpdatedNotification => CodexPlanLimits.Parse(parameters),
                 "error" when (bool?)parameters["willRetry"] == true =>
                     new BackendNotice("codex_retry", "Codex is retrying a request."),
                 "warning" or "configWarning" => new BackendNotice("codex_warning", "Codex reported a warning."),
@@ -144,36 +150,38 @@ namespace Parley.Core.Codex
             return new CodexPlanUpdated(snapshot, explanation);
         }
 
-        private UsageReported? Usage(JObject? usage)
+        private async Task PublishUsageAsync(JObject? usage, CancellationToken token)
         {
             if (usage?["last"] is not JObject last)
             {
-                return null;
+                return;
+            }
+
+            var input = (long?)last["inputTokens"] ?? 0;
+            var output = (long?)last["outputTokens"] ?? 0;
+            var window = (long?)usage["modelContextWindow"] ?? 0;
+            if (window > 0)
+            {
+                var used = (long?)last["totalTokens"] ?? input + output;
+                var context = new ContextUsageReported(used, window);
+                await _sink.PublishAsync(context, token).ConfigureAwait(false);
             }
 
             var total = usage["total"];
             if (total is not null && JToken.DeepEquals(total, _usageTotal))
             {
-                return null;
+                return;
             }
 
             _usageTotal = total;
-            var input = (long?)last["inputTokens"] ?? 0;
-            var output = (long?)last["outputTokens"] ?? 0;
-            return new UsageReported(input, output);
-        }
-
-        private static BackendNotice? RateLimits(JObject? snapshot)
-        {
-            var primary = (double?)(snapshot?["primary"] as JObject)?["usedPercent"];
-            var secondary = (double?)(snapshot?["secondary"] as JObject)?["usedPercent"];
-            if (!primary.HasValue && !secondary.HasValue)
+            var cached = (long?)last["cachedInputTokens"] ?? 0;
+            var report = new UsageReported(input, output)
             {
-                return null;
-            }
-
-            var detail = FormattableString.Invariant($"Primary used: {primary}%. Secondary used: {secondary}%.");
-            return new BackendNotice("codex_rate_limits", detail);
+                CacheReadTokens = cached,
+                InputIncludesCachedTokens = cached > 0,
+                ReasoningTokens = (long?)last["reasoningOutputTokens"] ?? 0
+            };
+            await _sink.PublishAsync(report, token).ConfigureAwait(false);
         }
 
         private static string? ToolName(JObject item)

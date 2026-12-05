@@ -14,6 +14,8 @@ The reference console uses operating-system locks on Windows, macOS and Linux. H
 
 A guarded append checks the current generation under the project lock and holds it through tail repair and flush. `AgentSession` also checks ownership before starting the backend and cooperatively cancels a running turn when it detects a takeover. A separate project execution lock stays held until the running backend and its tool calls return. After takeover, the new owner waits for that lock before starting a turn. A backend or tool that ignores cancellation can delay the next turn. Direct `ISessionStore.AppendAsync` on the underlying store is a low-level storage operation. Use the binding returned by `SessionAccess` for all writes to a managed project.
 
+Hosts that run several independent conversations in a project can set `SessionCreateRequest.UseSessionScopedLease` when creating each session. The store records that choice in metadata version 2. Ownership, takeover, and the execution lock are then scoped to the session ID. Existing version 1 sessions retain project-scoped ownership. Upgrade readers before using version 2 sessions.
+
 Run the offline reference flow with:
 
 ```sh

@@ -12,6 +12,81 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    public async Task ReadsNativeModelsWithoutSendingAPrompt()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var payload = JObject.Parse("""
+            {"models":[{"value":"sonnet","displayName":"Sonnet","description":"Coding"},{"value":"opus"}]}
+            """);
+        var process = new RecoveryProcess(null, _ => Assert.Fail("Model discovery sent a prompt."), payload);
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        await using var backend = new ClaudeCodeBackend(runner, options);
+
+        var catalog = await backend.ReadModelsAsync("/project", deadline.Token);
+
+        Assert.AreEqual(new BackendModel("sonnet", "Sonnet", "Coding"), catalog.Models[0]);
+        Assert.AreEqual(new BackendModel("opus", "opus", null), catalog.Models[1]);
+        Assert.AreEqual(0, process.UserMessages.Count);
+    }
+
+    [TestMethod]
+    public async Task ReadsPlanWindowsWithoutSendingAPrompt()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var process = new ReplayProcess
+        {
+            PlanUsage = JObject.Parse("""
+                {"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":31,"resets_at":"2030-01-01T00:00:00Z"},"seven_day":{"utilization":44,"resets_at":1893456000}}}
+                """)
+        };
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        await using var backend = new ClaudeCodeBackend(runner, options);
+
+        var limits = await backend.ReadPlanLimitsAsync("/project", deadline.Token);
+
+        var reset = DateTimeOffset.FromUnixTimeSeconds(1893456000);
+        Assert.AreEqual(new PlanLimitsReported(new PlanLimitWindow(31, reset), new PlanLimitWindow(44, reset)), limits);
+        Assert.AreEqual(true, (bool?)process.UsageRequest?["skip_behaviors"]);
+        Assert.AreEqual(0, process.Prompts);
+        Assert.IsTrue(process.Disposed);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ContextTelemetryPreservesSuccessfulTurnAndPartialLimits(bool replies)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var runner = new ReplayRunner();
+        runner.Process.ContextUsage = replies ? new JObject { ["totalTokens"] = 800, ["maxTokens"] = 2000 } : null;
+        var host = new ReplayHost();
+        var options = new ClaudeOptions("claude") { ReportContextUsage = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        Assert.AreEqual(75d, events.OfType<PlanLimitsReported>().Single().Session!.UsedPercent);
+        Assert.IsNull(events.OfType<PlanLimitsReported>().Single().Weekly);
+        var contexts = events.OfType<ContextUsageReported>().ToArray();
+        Assert.AreEqual(replies ? 1 : 0, contexts.Length);
+        if (replies)
+        {
+            Assert.AreEqual(new ContextUsageReported(800, 2000), contexts[0]);
+        }
+    }
+
+    [TestMethod]
     [DataRow("result", true, null)]
     [DataRow("stderr", true, null)]
     [DataRow("progress", false, "claude_session_not_found")]
@@ -408,6 +483,14 @@ public sealed class ClaudeCodeTests
 
         public string? Permission { get; private set; }
 
+        public JObject? PlanUsage { get; init; }
+
+        public JObject? ContextUsage { get; set; }
+
+        public JObject? UsageRequest { get; private set; }
+
+        public int Prompts { get; private set; }
+
         public Stream StandardInput { get; }
 
         public Stream StandardOutput => _output;
@@ -446,13 +529,16 @@ public sealed class ClaudeCodeTests
             var subtype = (string?)command["request"]?["subtype"];
             if (subtype is "initialize" or "set_permission_mode")
             {
-                var response = new JObject
-                {
-                    ["type"] = "control_response",
-                    ["response"] = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] }
-                };
-                var json = response.ToString(Newtonsoft.Json.Formatting.None);
-                _output.Send(json);
+                Reply(command, null);
+            }
+            else if (subtype == "get_usage")
+            {
+                UsageRequest = (JObject?)command["request"];
+                Reply(command, PlanUsage);
+            }
+            else if (subtype == "get_context_usage" && ContextUsage is { } usage)
+            {
+                Reply(command, usage);
             }
             else if (subtype == "interrupt")
             {
@@ -460,6 +546,7 @@ public sealed class ClaudeCodeTests
             }
             else if ((string?)command["type"] == "user")
             {
+                Prompts++;
                 if (CheckToolPolicy)
                 {
                     _output.Send("""
@@ -489,6 +576,19 @@ public sealed class ClaudeCodeTests
             }
         }
 
+        private void Reply(JObject command, JObject? payload)
+        {
+            var body = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] };
+            if (payload is not null)
+            {
+                body["response"] = payload;
+            }
+
+            var reply = new JObject { ["type"] = "control_response", ["response"] = body };
+            var json = reply.ToString(Newtonsoft.Json.Formatting.None);
+            _output.Send(json);
+        }
+
         private void SendFixture(int from, int to)
         {
             for (var i = from; i < to; i++)
@@ -507,7 +607,7 @@ public sealed class ClaudeCodeTests
         public Stream StandardError { get; }
         public List<JObject> UserMessages { get; } = [];
 
-        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser)
+        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser, JObject? initialize = null)
         {
             StandardError = new MemoryStream(Encoding.UTF8.GetBytes(stderr ?? string.Empty));
             StandardInput = new ReplayInput(command =>
@@ -520,7 +620,12 @@ public sealed class ClaudeCodeTests
                         return;
                     }
 
-                    var response = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] };
+                    var response = new JObject
+                    {
+                        ["subtype"] = "success",
+                        ["request_id"] = command["request_id"],
+                        ["response"] = initialize
+                    };
                     var message = new JObject { ["type"] = "control_response", ["response"] = response };
                     _output.Send(message.ToString(Newtonsoft.Json.Formatting.None));
                 }

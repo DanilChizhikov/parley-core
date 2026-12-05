@@ -35,14 +35,7 @@ namespace Parley.Core.Codex
             for (var i = 0; i < tools.Length; i++)
             {
                 var tool = tools[i];
-                var schema = ToolJson.ParseObject(tool.ParametersJson);
-                var declaration = new JObject
-                {
-                    ["type"] = "function",
-                    ["name"] = tool.Name,
-                    ["description"] = tool.Description,
-                    ["inputSchema"] = schema
-                };
+                var declaration = DeclareTool(tool);
                 var paths = tool.PathArguments.OrderBy(path => path, StringComparer.Ordinal);
                 DynamicTools.Add(declaration);
                 catalog.Add(new JObject
@@ -69,6 +62,18 @@ namespace Parley.Core.Codex
 
         internal static bool IsMarked(SessionMetadata metadata) =>
             metadata.Capabilities.Features.Contains(Capability, StringComparer.Ordinal);
+
+        internal static JObject DeclareTool(ToolDefinition tool)
+        {
+            var schema = ToolJson.ParseObject(tool.ParametersJson);
+            return new JObject
+            {
+                ["type"] = "function",
+                ["name"] = tool.Name,
+                ["description"] = tool.Description,
+                ["inputSchema"] = schema
+            };
+        }
 
         public static async Task<CodexGovernance> OpenAsync(
             TurnRequest request, IGovernedCodexRunner runner, CancellationToken token)

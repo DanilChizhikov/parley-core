@@ -51,7 +51,9 @@ namespace Parley.Core.OpenAi
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan))
+            var legacy = request.ToolPolicy?.UseLegacyPermissionModes == true &&
+                request.Mode is PermissionMode.BypassPermissions or PermissionMode.DontAsk;
+            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan) && !legacy)
             {
                 throw new AgentBackendException("openai_permission_mode", "The requested permission mode is unavailable.");
             }
@@ -284,7 +286,7 @@ namespace Parley.Core.OpenAi
             var window = Math.Max(2048, _options.ContextWindow);
             var maxTokens = Math.Clamp(_options.MaxTokens, 256, window / 2);
             var limits = (Window: window, MaxTokens: maxTokens);
-            var messages = _history.Fit(request.System, request.Tools, limits);
+            var (messages, estimatedTokens) = _history.Fit(request.System, request.Tools, limits);
             var body = new JObject
             {
                 ["model"] = _options.Model,
@@ -309,9 +311,16 @@ namespace Parley.Core.OpenAi
 
             round.Complete();
             await PublishAsync(round, sink, cancellationToken).ConfigureAwait(false);
+            var estimatedContext = new ContextUsageReported(estimatedTokens, window);
+            await sink.PublishAsync(estimatedContext, cancellationToken).ConfigureAwait(false);
             if (round.HasUsage)
             {
-                var usage = new UsageReported(round.PromptTokens, round.CompletionTokens);
+                var usage = new UsageReported(round.PromptTokens, round.CompletionTokens)
+                {
+                    CacheReadTokens = round.CachedTokens,
+                    InputIncludesCachedTokens = round.CachedTokens > 0,
+                    ReasoningTokens = round.ReasoningTokens
+                };
                 await sink.PublishAsync(usage, cancellationToken).ConfigureAwait(false);
                 var messageChars = messages.ToString(Formatting.None).Length;
                 var toolChars = request.Tools?.ToString(Formatting.None).Length ?? 0;

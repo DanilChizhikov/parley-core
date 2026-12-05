@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,18 +27,25 @@ namespace Parley.Core
             _directory = Path.Combine(ProjectRoot, ".parley", "sessions");
         }
 
-        public async ValueTask<SessionMetadata> CreateAsync(SessionCreateRequest request, CancellationToken cancellationToken)
+        public ValueTask<SessionMetadata> CreateAsync(SessionCreateRequest request, CancellationToken cancellationToken)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!SessionJson.IsValid(request))
-            {
-                throw new ArgumentException("Working directory, backend and capabilities are required.", nameof(request));
-            }
-
             var id = Guid.NewGuid();
             var metadata = new SessionMetadata(id, DateTimeOffset.UtcNow, request);
-            var path = SessionPath(id);
-            var staging = path + ".creating";
+            return ImportAsync(metadata, Enumerable.Empty<SessionRecord>(), cancellationToken);
+        }
+
+        public async ValueTask<SessionMetadata> ImportAsync(
+            SessionMetadata metadata, IEnumerable<SessionRecord> records, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (metadata.Id == Guid.Empty || metadata.CreatedAt == default || metadata.CreatedAt.Offset != TimeSpan.Zero ||
+                !SessionJson.IsValid(metadata.Configuration))
+            {
+                throw new ArgumentException("A valid session ID, UTC creation time and configuration are required.", nameof(metadata));
+            }
+
+            var path = SessionPath(metadata.Id);
+            var staging = $"{path}.creating-{Guid.NewGuid():N}";
             var metadataPath = Path.Combine(staging, MetadataFile);
             var historyPath = Path.Combine(staging, HistoryFile);
             var bytes = SessionJson.WriteMetadata(metadata);
@@ -45,8 +53,7 @@ namespace Parley.Core
             try
             {
                 await WriteAsync(metadataPath, bytes, cancellationToken).ConfigureAwait(false);
-                var empty = Array.Empty<byte>();
-                await WriteAsync(historyPath, empty, cancellationToken).ConfigureAwait(false);
+                await WriteHistoryAsync(historyPath, records, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 FileSystem.MoveDirectory(staging, path);
                 return metadata;
@@ -55,6 +62,20 @@ namespace Parley.Core
             {
                 FileSystem.DeleteDirectoryTree(staging);
             }
+        }
+
+        private async ValueTask WriteHistoryAsync(string path, IEnumerable<SessionRecord> records, CancellationToken cancellationToken)
+        {
+            var request = new FileOpenRequest(path, FileMode.Create, FileAccess.Write);
+            using var output = await FileSystem.OpenAsync(request, cancellationToken).ConfigureAwait(false);
+            foreach (var record in records)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var bytes = SessionJson.WriteRecord(record);
+                await output.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+            }
+
+            await output.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
 
         public async ValueTask<SessionMetadata> OpenAsync(Guid sessionId, CancellationToken cancellationToken)

@@ -6,6 +6,44 @@ namespace Parley.Core.Claude
 {
     internal static class ClaudeRateLimits
     {
+        internal static PlanLimitsReported? ReadUsage(JObject? response)
+        {
+            if ((bool?)response?["rate_limits_available"] == false)
+            {
+                return new PlanLimitsReported(null, null, Unavailable: true);
+            }
+
+            var limits = response?["rate_limits"] as JObject;
+            var session = ReadWindow(limits?["five_hour"] as JObject, sdkEvent: false);
+            var weekly = ReadWindow(limits?["seven_day"] as JObject, sdkEvent: false);
+            return session is null && weekly is null ? null : new PlanLimitsReported(session, weekly);
+        }
+
+        internal static PlanLimitsReported? ReadEvent(JObject? info)
+        {
+            var windows = info?["unifiedWindows"] as JObject;
+            var session = ReadWindow(windows?["five_hour"] as JObject, sdkEvent: true);
+            var weekly = ReadWindow(windows?["seven_day"] as JObject, sdkEvent: true);
+            switch ((string?)info?["rateLimitType"])
+            {
+                case "five_hour":
+                    session ??= ReadWindow(info, sdkEvent: true);
+                    break;
+                case "seven_day":
+                    weekly ??= ReadWindow(info, sdkEvent: true);
+                    break;
+            }
+
+            return session is null && weekly is null ? null : new PlanLimitsReported(session, weekly);
+        }
+
+        private static PlanLimitWindow? ReadWindow(JObject? data, bool sdkEvent)
+        {
+            var used = (double?)data?["utilization"];
+            var resets = data?[sdkEvent ? "resetsAt" : "resets_at"];
+            return PlanLimitWindow.Read(sdkEvent ? used * 100 : used, resets);
+        }
+
         internal static BackendNotice? Parse(JObject? info)
         {
             if (info is null)

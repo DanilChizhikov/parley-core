@@ -12,6 +12,7 @@ namespace Parley.Core
     internal static class SessionJson
     {
         private const int Version = 1;
+        private const int SessionScopedMetadataVersion = 2;
         private static readonly UTF8Encoding Utf8 = new(false, true);
         private static readonly Regex JsonTokens = new(
             @"\A(?>(?>[ \t\r\n]+)|""(?>[^""\\\x00-\x1F]+|\\(?:[""\\/bfnrt]|u[0-9a-fA-F]{4}))*""|"
@@ -31,10 +32,11 @@ namespace Parley.Core
         {
             var envelope = new MetadataDocument
             {
-                Version = Version,
+                Version = metadata.Configuration.UseSessionScopedLease ? SessionScopedMetadataVersion : Version,
                 Id = metadata.Id,
                 CreatedAt = metadata.CreatedAt,
                 WorkingDirectory = metadata.WorkingDirectory,
+                LeaseScope = metadata.Configuration.UseSessionScopedLease ? "session" : null,
                 Backend = metadata.Backend,
                 Tools = metadata.Capabilities.Tools,
                 Features = metadata.Capabilities.Features
@@ -44,12 +46,17 @@ namespace Parley.Core
 
         public static SessionMetadata ReadMetadata(ReadOnlyMemory<byte> bytes, Guid sessionId)
         {
-            var value = ReadDocument(bytes.Span);
+            var value = ReadDocument(bytes.Span, SessionScopedMetadataVersion);
             CheckFieldTypes(value, MetadataFieldType);
             var document = Deserialize<MetadataDocument>(value);
             var configuration = new SessionCreateRequest(
-                document.WorkingDirectory, document.Backend, new SessionCapabilitySnapshot(document.Tools, document.Features));
-            if (document.Id != sessionId || document.CreatedAt == default || document.CreatedAt.Offset != TimeSpan.Zero ||
+                document.WorkingDirectory, document.Backend, new SessionCapabilitySnapshot(document.Tools, document.Features))
+            {
+                UseSessionScopedLease = document.Version == SessionScopedMetadataVersion
+            };
+            var leaseScope = document.Version == SessionScopedMetadataVersion ? "session" : null;
+            if (document.LeaseScope != leaseScope ||
+                document.Id != sessionId || document.CreatedAt == default || document.CreatedAt.Offset != TimeSpan.Zero ||
                 !IsValid(configuration))
             {
                 throw new InvalidDataException("Invalid session metadata.");
@@ -122,7 +129,7 @@ namespace Parley.Core
             return Utf8.GetBytes(output.ToString() + suffix);
         }
 
-        private static JObject ReadDocument(ReadOnlySpan<byte> bytes)
+        private static JObject ReadDocument(ReadOnlySpan<byte> bytes, int supportedVersion = Version)
         {
             try
             {
@@ -141,7 +148,8 @@ namespace Parley.Core
                     throw new InvalidDataException("Unexpected content after the session document.");
                 }
 
-                if (content["version"] is not JValue { Type: JTokenType.Integer } version || !Equals(version.Value, (long)Version))
+                if (content["version"] is not JValue { Value: long version } ||
+                    (version != Version && version != supportedVersion))
                 {
                     throw new InvalidDataException("Unsupported session document version.");
                 }
@@ -218,6 +226,9 @@ namespace Parley.Core
 
             [JsonProperty("workingDirectory", Required = Required.Always)]
             public string WorkingDirectory { get; set; } = null!;
+
+            [JsonProperty("leaseScope")]
+            public string? LeaseScope { get; set; }
 
             [JsonProperty("backend", Required = Required.Always)]
             public string Backend { get; set; } = null!;

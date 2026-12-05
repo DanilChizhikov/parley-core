@@ -30,7 +30,7 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
         Owner = await _project.AcquireAsync(id, CancellationToken.None);
     }
 
-    internal static async Task<ToolPolicyReplaySession> CreateAsync(string backend, bool worktree = false)
+    internal static async Task<ToolPolicyReplaySession> CreateAsync(string backend, bool worktree = false, bool nativeCodex = false)
     {
         var root = Directory.CreateTempSubdirectory("parley-tool-replay-");
         try
@@ -41,7 +41,7 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
             var features = new List<string>();
             if (backend == "codex")
             {
-                features.Add(CodexBackend.GovernedCapability);
+                features.Add(nativeCodex ? CodexBackend.NativeToolPolicyCapability : CodexBackend.GovernedCapability);
             }
 
             if (worktree || backend == "codex")
@@ -64,7 +64,11 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
 
     internal TurnRequest Turn(string tool, ToolEffect effect, PermissionMode mode)
     {
-        var definition = new ToolDefinition(tool, "Replay a bounded tool.", """{"type":"object"}""") { Effect = effect };
+        var definition = new ToolDefinition(tool, "Replay a bounded tool.", """{"type":"object"}""")
+        {
+            Effect = effect,
+            RequiresUnityGrant = tool == "unity_test"
+        };
         var runtime = new Runtime(definition);
         var registry = new ToolRegistry(runtime);
         var policy = new SessionToolPolicy(Owner, registry, runtime);

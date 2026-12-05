@@ -58,6 +58,32 @@ public sealed class ToolPolicyTests
     }
 
     [TestMethod]
+    [DataRow(PermissionMode.Manual, ToolEffect.Read, false, true, 0)]
+    [DataRow(PermissionMode.Auto, ToolEffect.Edit, false, true, 1)]
+    [DataRow(PermissionMode.DontAsk, ToolEffect.Read, false, true, 0)]
+    [DataRow(PermissionMode.DontAsk, ToolEffect.Edit, false, false, 0)]
+    [DataRow(PermissionMode.DontAsk, ToolEffect.UserInput, false, false, 0)]
+    [DataRow(PermissionMode.BypassPermissions, ToolEffect.Process, false, true, 0)]
+    [DataRow(PermissionMode.BypassPermissions, ToolEffect.Opaque, true, false, 0)]
+    public async Task CompatibleModesKeepUnityGrantAndPromptRules(
+        PermissionMode mode, ToolEffect effect, bool unity, bool allowed, int approvals)
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definition = Define(effect) with { RequiresUnityGrant = unity };
+        var registry = new ToolRegistry(new Provider(definition));
+        var policy = new SessionToolPolicy(owner, registry, runtime) { UseLegacyPermissionModes = true };
+        var sink = new Sink();
+        var call = new ToolCall("tool-1", definition.Name, "{}");
+
+        var result = await policy.DispatchAsync(call, (mode, sink), Token);
+
+        Assert.AreEqual(!allowed, result.IsError);
+        Assert.AreEqual(allowed ? 1 : 0, runtime.Executions.Count);
+        Assert.AreEqual(approvals, sink.Approvals);
+    }
+
+    [TestMethod]
     public async Task ApprovalCannotGrantUnityOrChangeAnUnregisteredTool()
     {
         await using var owner = await AcquireAsync();
