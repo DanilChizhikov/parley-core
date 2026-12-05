@@ -158,6 +158,24 @@ namespace Parley.Core.Codex
             return new BackendModelCatalog(models, efforts);
         }
 
+        public async Task<PlanLimitsReported?> ReadPlanLimitsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_options.ApiKey is not null)
+            {
+                return new PlanLimitsReported(null, null, Unavailable: true);
+            }
+
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(StartupTimeout);
+            await using var rpc = await _process.OpenAsync((workingDirectory, null), deadline.Token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, null, deadline.Token).ConfigureAwait(false);
+            var parameters = new JObject();
+            var request = new RpcRequest(CodexPlanLimits.ReadMethod, parameters, "codex_plan_limits_unavailable");
+            var response = await RequestAsync(rpc, request, deadline.Token).ConfigureAwait(false);
+            return CodexPlanLimits.Parse(response);
+        }
+
         private static void AddModels(JArray? items,
             (List<BackendModel> Models, HashSet<string> Seen, List<string> Efforts) catalog)
         {

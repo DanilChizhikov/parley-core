@@ -45,6 +45,23 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
+    public async Task EstimatesContextWhenProviderOmitsUsage()
+    {
+        using var handler = new ReplayHandler(Reply);
+        using var client = new HttpClient(handler);
+        var options = Options() with { ContextWindow = 4096 };
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        var sink = new Sink();
+
+        await RunAsync(backend, sink);
+
+        var context = sink.Events.OfType<ContextUsageReported>().Single();
+        Assert.AreEqual(4096L, context.WindowTokens);
+        Assert.IsTrue(context.UsedTokens > 0);
+        Assert.IsFalse(sink.Events.OfType<UsageReported>().Any());
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task GovernedNativeAndTextCallsUseTheSameRegistry(bool textTools)

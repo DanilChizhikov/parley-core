@@ -8,6 +8,8 @@ namespace Parley.Core.Claude
 
         public string? Effort { get; init; }
 
+        public bool ReportContextUsage { get; init; }
+
         public ClaudeAuthProfile? Authentication { get; init; }
 
         public IClaudeToolBridge? ToolBridge { get; init; }

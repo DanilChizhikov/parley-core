@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -81,6 +82,18 @@ namespace Parley.Core.Claude
                         var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
                         _sessionId = (string?)result["session_id"] ?? _sessionId;
                         ThrowIfFailed(result);
+                        if (_options.ReportContextUsage)
+                        {
+                            var details = new JObject { ["subtype"] = "get_context_usage", ["detail"] = "summary" };
+                            var utilization = await ReadTelemetryAsync(transport, details, cancellationToken).ConfigureAwait(false);
+                            if (utilization?["totalTokens"] is JValue { Value: long used } &&
+                                utilization["maxTokens"] is JValue { Value: long window } && used >= 0 && window > 0)
+                            {
+                                var context = new ContextUsageReported(used, window);
+                                await sink.PublishAsync(context, cancellationToken).ConfigureAwait(false);
+                            }
+                        }
+
                         return;
                     }
                     catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
@@ -135,6 +148,19 @@ namespace Parley.Core.Claude
                 }).ToArray() ?? Array.Empty<BackendModel>();
             var efforts = new[] { "low", "medium", "high", "xhigh", "max" };
             return new BackendModelCatalog(models, efforts);
+        }
+
+        public async Task<PlanLimitsReported?> ReadPlanLimitsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            var session = new SessionContext(Guid.NewGuid(), workingDirectory);
+            var request = new TurnRequest(string.Empty, session);
+            var launch = ("default", (string?)null);
+            await using var transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
+            await InitializeAsync(transport, bridge, cancellationToken).ConfigureAwait(false);
+            var details = new JObject { ["subtype"] = "get_usage", ["skip_behaviors"] = true };
+            var response = await ReadTelemetryAsync(transport, details, cancellationToken).ConfigureAwait(false);
+            return ClaudeRateLimits.ReadUsage(response);
         }
 
         public ValueTask DisposeAsync() => StopAsync();
@@ -222,36 +248,57 @@ namespace Parley.Core.Claude
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
-            var id = Guid.NewGuid().ToString("N");
             var body = new JObject { ["subtype"] = "initialize", ["hooks"] = null };
-            var request = ClaudeWire.Request(id, body);
             try
             {
-                await transport.WriteAsync(request, deadline.Token).ConfigureAwait(false);
-                while (true)
-                {
-                    var message = await transport.ReadAsync(deadline.Token).ConfigureAwait(false);
-                    switch ((string?)message["type"])
-                    {
-                        case "control_response" when message["response"] is JObject reply && (string?)reply["request_id"] == id:
-                            if ((string?)reply["subtype"] == "success")
-                            {
-                                return reply["response"] as JObject;
-                            }
-
-                            throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
-                        case "control_request" when (string?)message["request_id"] is { } controlId:
-                            var bridgeReply = await SdkMcpBridge.InitializeAsync(message, bridge, deadline.Token)
-                                .ConfigureAwait(false);
-                            var response = bridgeReply ?? ClaudeWire.Error(controlId);
-                            await transport.WriteAsync(response, deadline.Token).ConfigureAwait(false);
-                            break;
-                    }
-                }
+                var command = (body, bridge);
+                var reply = await ReadControlAsync(transport, command, deadline.Token).ConfigureAwait(false);
+                return (string?)reply["subtype"] == "success" ? reply["response"] as JObject
+                    : throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
                 throw new AgentBackendException("claude_initialize_timeout", "Claude did not initialize before the deadline.");
+            }
+        }
+
+        private static async Task<JObject?> ReadTelemetryAsync(ClaudeTransport transport, JObject body, CancellationToken token)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(3));
+            try
+            {
+                var command = (body, (SdkMcpBridge.Binding?)null);
+                var reply = await ReadControlAsync(transport, command, deadline.Token).ConfigureAwait(false);
+                return (string?)reply["subtype"] == "success" ? reply["response"] as JObject : null;
+            }
+            catch (Exception error) when (!token.IsCancellationRequested && error is AgentBackendException or IOException or OperationCanceledException)
+            {
+                return null;
+            }
+        }
+
+        private static async Task<JObject> ReadControlAsync(
+            ClaudeTransport transport, (JObject Body, SdkMcpBridge.Binding? Bridge) control, CancellationToken token)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            var request = ClaudeWire.Request(id, control.Body);
+            await transport.WriteAsync(request, token).ConfigureAwait(false);
+            while (true)
+            {
+                var message = await transport.ReadAsync(token).ConfigureAwait(false);
+                switch ((string?)message["type"])
+                {
+                    case "control_response" when message["response"] is JObject reply && (string?)reply["request_id"] == id:
+                        return reply;
+                    case "control_request" when (string?)message["request_id"] is { } controlId:
+                        var bridgeReply = control.Bridge is { } bridge
+                            ? await SdkMcpBridge.InitializeAsync(message, bridge, token).ConfigureAwait(false)
+                            : null;
+                        var response = bridgeReply ?? ClaudeWire.Error(controlId);
+                        await transport.WriteAsync(response, token).ConfigureAwait(false);
+                        break;
+                }
             }
         }
 

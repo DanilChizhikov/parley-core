@@ -39,6 +39,70 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    public async Task ReadsPlanWindowsBeforeOpeningAnyThread()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var options = new CodexOptions();
+        await using var backend = new CodexBackend(process, options);
+        var discovery = backend.ReadPlanLimitsAsync("/project", token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send("""{"id":1,"result":{}}""");
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send("""{"id":2,"result":{"requiresOpenaiAuth":false}}""");
+        await ExpectMethodAsync(process, "account/rateLimits/read", token);
+        process.Send("""
+            {"id":3,"result":{"rateLimits":{"primary":{"usedPercent":50}},"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":17,"windowDurationMins":10080},"secondary":{"usedPercent":5,"windowDurationMins":300,"resetsAt":1893456000}}}}}
+            """);
+
+        var limits = await discovery.WaitAsync(token);
+
+        var session = new PlanLimitWindow(5, DateTimeOffset.FromUnixTimeSeconds(1893456000));
+        var weekly = new PlanLimitWindow(17, null);
+        Assert.AreEqual(new PlanLimitsReported(session, weekly), limits);
+        Assert.IsFalse(process.HasPendingRequest());
+    }
+
+    [TestMethod]
+    public async Task ReportsContextAndDeduplicatesUsageWithoutDroppingPartialLimits()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn();
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[6]);
+        const string usage = """
+            {"method":"thread/tokenUsage/updated","params":{"threadId":"thread-example","turnId":"turn-example","tokenUsage":{"last":{"inputTokens":12,"cachedInputTokens":4,"outputTokens":3,"reasoningOutputTokens":2,"totalTokens":15},"total":{"totalTokens":15},"modelContextWindow":1000}}}
+            """;
+        process.Send(usage);
+        process.Send(usage);
+        process.Send("""{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":9}}}}""");
+        process.Send(lines[15]);
+
+        var finished = await running.WaitAsync(token);
+
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        var report = events.OfType<UsageReported>().Single();
+        Assert.AreEqual(4L, report.CacheReadTokens);
+        Assert.AreEqual(2L, report.ReasoningTokens);
+        Assert.IsTrue(report.InputIncludesCachedTokens);
+        var context = new ContextUsageReported(15, 1000);
+        CollectionAssert.AreEqual(new[] { context, context }, events.OfType<ContextUsageReported>().ToArray());
+        var limits = new PlanLimitsReported(new PlanLimitWindow(9, null), null);
+        Assert.AreEqual(limits, events.OfType<PlanLimitsReported>().Single());
+    }
+
+    [TestMethod]
     [DataRow("yes", "default", "Implement the plan.")]
     [DataRow("Include tests", "plan", "Include tests")]
     [DataRow("no", null, null)]

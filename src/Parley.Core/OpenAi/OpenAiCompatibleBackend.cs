@@ -286,7 +286,7 @@ namespace Parley.Core.OpenAi
             var window = Math.Max(2048, _options.ContextWindow);
             var maxTokens = Math.Clamp(_options.MaxTokens, 256, window / 2);
             var limits = (Window: window, MaxTokens: maxTokens);
-            var messages = _history.Fit(request.System, request.Tools, limits);
+            var (messages, estimatedTokens) = _history.Fit(request.System, request.Tools, limits);
             var body = new JObject
             {
                 ["model"] = _options.Model,
@@ -311,9 +311,16 @@ namespace Parley.Core.OpenAi
 
             round.Complete();
             await PublishAsync(round, sink, cancellationToken).ConfigureAwait(false);
+            var estimatedContext = new ContextUsageReported(estimatedTokens, window);
+            await sink.PublishAsync(estimatedContext, cancellationToken).ConfigureAwait(false);
             if (round.HasUsage)
             {
-                var usage = new UsageReported(round.PromptTokens, round.CompletionTokens);
+                var usage = new UsageReported(round.PromptTokens, round.CompletionTokens)
+                {
+                    CacheReadTokens = round.CachedTokens,
+                    InputIncludesCachedTokens = round.CachedTokens > 0,
+                    ReasoningTokens = round.ReasoningTokens
+                };
                 await sink.PublishAsync(usage, cancellationToken).ConfigureAwait(false);
                 var messageChars = messages.ToString(Formatting.None).Length;
                 var toolChars = request.Tools?.ToString(Formatting.None).Length ?? 0;
