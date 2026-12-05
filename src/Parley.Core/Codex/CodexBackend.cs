@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -34,8 +35,10 @@ namespace Parley.Core.Codex
 
             var policy = request.ToolPolicy;
             var nativePolicy = _options.UseNativeToolPolicy;
+            var legacy = nativePolicy && policy?.UseLegacyPermissionModes == true &&
+                request.Mode is PermissionMode.DontAsk or PermissionMode.BypassPermissions;
             if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan) &&
-                (request.Mode != PermissionMode.FullAuto || policy is null || nativePolicy))
+                !legacy && (request.Mode != PermissionMode.FullAuto || policy is null || nativePolicy))
             {
                 throw new AgentBackendException("codex_permission_mode_unsupported", "Codex cannot use this permission mode.");
             }
@@ -121,6 +124,69 @@ namespace Parley.Core.Codex
                 var turn = new CodexTurn(rpc, sink, execution);
                 _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public async Task<BackendModelCatalog> ReadModelsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(StartupTimeout);
+            await using var rpc = await _process.OpenAsync((workingDirectory, null), deadline.Token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, null, deadline.Token).ConfigureAwait(false);
+            var models = new List<BackendModel>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var efforts = new List<string>();
+            string? cursor = null;
+            for (var page = 0; page < 20; page++)
+            {
+                var parameters = new JObject();
+                if (cursor is not null)
+                {
+                    parameters["cursor"] = cursor;
+                }
+
+                var request = new RpcRequest("model/list", parameters, "codex_models_unavailable");
+                var result = await RequestAsync(rpc, request, deadline.Token).ConfigureAwait(false);
+                AddModels(result["data"] as JArray, (models, seen, efforts));
+                cursor = (string?)result["nextCursor"];
+                if (string.IsNullOrEmpty(cursor))
+                {
+                    break;
+                }
+            }
+
+            return new BackendModelCatalog(models, efforts);
+        }
+
+        private static void AddModels(JArray? items,
+            (List<BackendModel> Models, HashSet<string> Seen, List<string> Efforts) catalog)
+        {
+            if (items is null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i] is not JObject item || (bool?)item["hidden"] == true ||
+                    (string?)item["model"] is not { Length: > 0 } id || !catalog.Seen.Add(id))
+                {
+                    continue;
+                }
+
+                var model = new BackendModel(id, (string?)item["displayName"] ?? id, (string?)item["description"]);
+                catalog.Models.Add(model);
+                if (item["supportedReasoningEfforts"] is JArray efforts)
+                {
+                    for (var j = 0; j < efforts.Count; j++)
+                    {
+                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort &&
+                            !catalog.Efforts.Contains(effort))
+                        {
+                            catalog.Efforts.Add(effort);
+                        }
+                    }
+                }
             }
         }
 
@@ -227,17 +293,7 @@ namespace Parley.Core.Codex
 
         private async Task<JObject> InitializeAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, CancellationToken token)
         {
-            var initialize = new JObject
-            {
-                ["clientInfo"] = new JObject { ["name"] = "parley", ["title"] = "Parley", ["version"] = "0.1.0" },
-                ["capabilities"] = new JObject { ["experimentalApi"] = true }
-            };
-            var initialization = new RpcRequest("initialize", initialize, "codex_initialize_failed");
-            var result = await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
-            turn.Governance?.VerifyInitialization(result);
-            var initialized = new JObject { ["method"] = "initialized" };
-            await rpc.SendAsync(initialized, token).ConfigureAwait(false);
-            await CheckAccountAsync(rpc, token).ConfigureAwait(false);
+            await InitializeConnectionAsync(rpc, turn.Governance, token).ConfigureAwait(false);
 
             var request = turn.Request;
             var governed = turn.Governance is not null;
@@ -252,7 +308,7 @@ namespace Parley.Core.Codex
                 ["cwd"] = directory,
                 ["approvalPolicy"] = ApprovalPolicy(mode, governed),
                 ["approvalsReviewer"] = "user",
-                ["sandbox"] = !governed && mode == PermissionMode.AcceptEdits ? "workspace-write" : "read-only"
+                ["sandbox"] = SandboxMode(mode, governed)
             };
             if (!string.IsNullOrWhiteSpace(_options.Model))
             {
@@ -289,6 +345,21 @@ namespace Parley.Core.Codex
                 _ => new RpcRequest("thread/fork", parameters, "codex_fork_failed")
             };
             return await RequestAsync(rpc, thread, token).ConfigureAwait(false);
+        }
+
+        private async Task InitializeConnectionAsync(CodexRpc rpc, CodexGovernance? governance, CancellationToken token)
+        {
+            var initialize = new JObject
+            {
+                ["clientInfo"] = new JObject { ["name"] = "parley", ["title"] = "Parley", ["version"] = "0.1.0" },
+                ["capabilities"] = new JObject { ["experimentalApi"] = true }
+            };
+            var initialization = new RpcRequest("initialize", initialize, "codex_initialize_failed");
+            var result = await RequestAsync(rpc, initialization, token).ConfigureAwait(false);
+            governance?.VerifyInitialization(result);
+            var initialized = new JObject { ["method"] = "initialized" };
+            await rpc.SendAsync(initialized, token).ConfigureAwait(false);
+            await CheckAccountAsync(rpc, token).ConfigureAwait(false);
         }
 
         private async Task CheckAccountAsync(CodexRpc rpc, CancellationToken token)
@@ -349,6 +420,10 @@ namespace Parley.Core.Codex
                 sandbox["excludeTmpdirEnvVar"] = true;
                 sandbox["excludeSlashTmp"] = true;
             }
+            else if (!governed && mode == PermissionMode.BypassPermissions)
+            {
+                sandbox = new JObject { ["type"] = "dangerFullAccess" };
+            }
 
             var parameters = new JObject
             {
@@ -408,8 +483,16 @@ namespace Parley.Core.Codex
 
         private static string ApprovalPolicy(PermissionMode mode, bool governed)
         {
-            return governed || mode == PermissionMode.Plan ? "never" : "on-request";
+            return governed || mode is PermissionMode.Plan or PermissionMode.DontAsk or PermissionMode.BypassPermissions
+                ? "never" : "on-request";
         }
+
+        private static string SandboxMode(PermissionMode mode, bool governed) => (mode, governed) switch
+        {
+            (PermissionMode.AcceptEdits, false) => "workspace-write",
+            (PermissionMode.BypassPermissions, false) => "danger-full-access",
+            _ => "read-only"
+        };
 
         private static AgentBackendException StartupTimedOut()
         {

@@ -51,7 +51,9 @@ namespace Parley.Core.OpenAi
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan))
+            var legacy = request.ToolPolicy?.UseLegacyPermissionModes == true &&
+                request.Mode is PermissionMode.BypassPermissions or PermissionMode.DontAsk;
+            if (request.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan) && !legacy)
             {
                 throw new AgentBackendException("openai_permission_mode", "The requested permission mode is unavailable.");
             }

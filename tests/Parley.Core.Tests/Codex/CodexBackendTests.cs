@@ -10,6 +10,35 @@ namespace Parley.Core.Tests;
 public sealed class CodexBackendTests
 {
     [TestMethod]
+    public async Task ListsModelsAcrossPagesBeforeOpeningAnyThread()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var options = new CodexOptions();
+        await using var backend = new CodexBackend(process, options);
+        var discovery = backend.ReadModelsAsync("/project", token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send("""{"id":1,"result":{}}""");
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send("""{"id":2,"result":{"requiresOpenaiAuth":false}}""");
+        await ExpectMethodAsync(process, "model/list", token);
+        process.Send("""
+            {"id":3,"result":{"data":[{"model":"first","displayName":"First","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"private","hidden":true}],"nextCursor":"more"}}
+            """);
+        var next = await ExpectMethodAsync(process, "model/list", token);
+        Assert.AreEqual("more", next["params"]!["cursor"]!.GetValue<string>());
+        process.Send("""{"id":4,"result":{"data":[{"model":"second"}],"nextCursor":null}}""");
+
+        var catalog = await discovery.WaitAsync(token);
+
+        CollectionAssert.AreEqual(new[] { "first", "second" }, catalog.Models.Select(model => model.Id).ToArray());
+        CollectionAssert.AreEqual(new[] { "high" }, catalog.ReasoningEfforts.ToArray());
+        Assert.IsFalse(process.HasPendingRequest());
+    }
+
+    [TestMethod]
     [DataRow("yes", "default", "Implement the plan.")]
     [DataRow("Include tests", "plan", "Include tests")]
     [DataRow("no", null, null)]

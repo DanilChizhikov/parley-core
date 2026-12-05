@@ -12,6 +12,27 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    public async Task ReadsNativeModelsWithoutSendingAPrompt()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var payload = JObject.Parse("""
+            {"models":[{"value":"sonnet","displayName":"Sonnet","description":"Coding"},{"value":"opus"}]}
+            """);
+        var process = new RecoveryProcess(null, _ => Assert.Fail("Model discovery sent a prompt."), payload);
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        await using var backend = new ClaudeCodeBackend(runner, options);
+
+        var catalog = await backend.ReadModelsAsync("/project", deadline.Token);
+
+        Assert.AreEqual(new BackendModel("sonnet", "Sonnet", "Coding"), catalog.Models[0]);
+        Assert.AreEqual(new BackendModel("opus", "opus", null), catalog.Models[1]);
+        Assert.AreEqual(0, process.UserMessages.Count);
+    }
+
+    [TestMethod]
     [DataRow("result", true, null)]
     [DataRow("stderr", true, null)]
     [DataRow("progress", false, "claude_session_not_found")]
@@ -507,7 +528,7 @@ public sealed class ClaudeCodeTests
         public Stream StandardError { get; }
         public List<JObject> UserMessages { get; } = [];
 
-        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser)
+        public RecoveryProcess(string? stderr, Action<ReplayOutput> onUser, JObject? initialize = null)
         {
             StandardError = new MemoryStream(Encoding.UTF8.GetBytes(stderr ?? string.Empty));
             StandardInput = new ReplayInput(command =>
@@ -520,7 +541,12 @@ public sealed class ClaudeCodeTests
                         return;
                     }
 
-                    var response = new JObject { ["subtype"] = "success", ["request_id"] = command["request_id"] };
+                    var response = new JObject
+                    {
+                        ["subtype"] = "success",
+                        ["request_id"] = command["request_id"],
+                        ["response"] = initialize
+                    };
                     var message = new JObject { ["type"] = "control_response", ["response"] = response };
                     _output.Send(message.ToString(Newtonsoft.Json.Formatting.None));
                 }

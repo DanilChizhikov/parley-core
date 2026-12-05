@@ -110,18 +110,19 @@ namespace Parley.Core.Claude
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
-                    case "can_use_tool" when _policy is not null:
+                    case "can_use_tool" when _policy is not null &&
+                        (_policy.UseLegacyPermissionModes == false || IsMcpTool(control.Body)):
                         var authorized = _bridge.IsGovernedMcpTool((string?)control.Body["tool_name"]);
                         var requestInput = control.Body["input"] as JObject ?? new JObject();
                         var forwarding = new ApprovalDecision(authorized);
                         var outcome = ClaudeWire.Permission(forwarding, requestInput);
                         response = ClaudeWire.Reply(control.Id, outcome);
                         break;
-                    case "can_use_tool" when _mode == PermissionMode.Plan:
+                    case "can_use_tool" when _mode is PermissionMode.Plan or PermissionMode.DontAsk:
                         var denial = new JObject
                         {
                             ["behavior"] = "deny",
-                            ["message"] = "Tool approval is disabled in Plan mode."
+                            ["message"] = "Tool approval is disabled in this mode."
                         };
                         response = ClaudeWire.Reply(control.Id, denial);
                         break;
@@ -132,7 +133,10 @@ namespace Parley.Core.Claude
                         var arguments = ClaudeWire.Serialize(input);
                         var toolId = (string?)control.Body["tool_use_id"] ?? control.Id;
                         var call = new ToolCall(toolId, name, arguments);
-                        var approval = await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
+                        var approval = _mode == PermissionMode.BypassPermissions &&
+                            name is not ("AskUserQuestion" or "EnterPlanMode" or "ExitPlanMode")
+                            ? new ApprovalDecision(true)
+                            : await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
                         var permission = ClaudeWire.Permission(approval, input);
                         response = ClaudeWire.Reply(control.Id, permission);
                         break;
@@ -156,6 +160,9 @@ namespace Parley.Core.Claude
                 await _transport.WriteAsync(failure, token).ConfigureAwait(false);
             }
         }
+
+        private static bool IsMcpTool(JObject request) =>
+            ((string?)request["tool_name"])?.StartsWith("mcp__", StringComparison.Ordinal) == true;
 
         private async Task MapAfterAsync(Task previous, JObject message, CancellationToken token)
         {

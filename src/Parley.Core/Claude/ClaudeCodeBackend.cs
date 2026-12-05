@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -34,7 +35,8 @@ namespace Parley.Core.Claude
             }
 
             var policy = request.ToolPolicy;
-            var mode = policy is null ? ToNativeMode(request.Mode) : "default";
+            var useNative = policy is null || (policy.UseLegacyPermissionModes && request.Mode != PermissionMode.FullAuto);
+            var mode = useNative ? ToNativeMode(request.Mode) : "default";
             if (request.Mode == PermissionMode.FullAuto && _processRunner is not IGovernedClaudeRunner)
             {
                 throw new AgentBackendException("claude_governed_runtime_unavailable", "Claude requires a governed process runner.");
@@ -61,7 +63,8 @@ namespace Parley.Core.Claude
                             var resume = attempt == 0 ? request.Session.BackendSessionId ?? (sameSession ? _sessionId : null) : null;
                             await StopAsync().ConfigureAwait(false);
                             _sessionId = resume;
-                            _transport = await StartAsync(request, mode, cancellationToken).ConfigureAwait(false);
+                            var launch = (mode, _sessionId);
+                            _transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
                             _context = request.Session;
                             _mode = request.Mode;
                             _policy = policy;
@@ -115,6 +118,25 @@ namespace Parley.Core.Claude
             }
         }
 
+        public async Task<BackendModelCatalog> ReadModelsAsync(string workingDirectory, CancellationToken cancellationToken)
+        {
+            var session = new SessionContext(Guid.NewGuid(), workingDirectory);
+            var request = new TurnRequest(string.Empty, session);
+            var launch = ("default", (string?)null);
+            await using var transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
+            var response = await InitializeAsync(transport, bridge, cancellationToken).ConfigureAwait(false);
+            var models = (response?["models"] as JArray)?.OfType<JObject>()
+                .Where(model => !string.IsNullOrWhiteSpace((string?)model["value"]))
+                .Select(model =>
+                {
+                    var id = (string)model["value"]!;
+                    return new BackendModel(id, (string?)model["displayName"] ?? id, (string?)model["description"]);
+                }).ToArray() ?? Array.Empty<BackendModel>();
+            var efforts = new[] { "low", "medium", "high", "xhigh", "max" };
+            return new BackendModelCatalog(models, efforts);
+        }
+
         public ValueTask DisposeAsync() => StopAsync();
 
         private bool IsSameSession(SessionContext session) =>
@@ -126,20 +148,21 @@ namespace Parley.Core.Claude
             (request.Session.BackendSessionId is null || request.Session.BackendSessionId == _sessionId ||
                 request.Session.BackendSessionId == _context?.BackendSessionId);
 
-        private async Task<ClaudeTransport> StartAsync(TurnRequest turn, string mode, CancellationToken token)
+        private async Task<ClaudeTransport> StartAsync(
+            TurnRequest turn, (string Mode, string? SessionId) launch, CancellationToken token)
         {
             var profile = _options.Authentication ?? new ClaudeAuthProfile();
             var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
-            var arguments = BuildArguments(mode, auth.Settings, turn);
+            var arguments = BuildArguments(launch, auth.Settings, turn);
             var request = new ProcessRequest(_options.Executable, arguments, turn.Session.WorkingDirectory);
             request = request.WithEnvironment(auth.Variables);
             var running = turn.Mode == PermissionMode.FullAuto
                 ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
                 : await _processRunner.StartAsync(request, token).ConfigureAwait(false);
-            return new ClaudeTransport(running, turn.Session.ForkBackendSessionId ?? _sessionId);
+            return new ClaudeTransport(running, turn.Session.ForkBackendSessionId ?? launch.SessionId);
         }
 
-        private List<string> BuildArguments(string mode, JObject settings, TurnRequest turn)
+        private List<string> BuildArguments((string Mode, string? SessionId) launch, JObject settings, TurnRequest turn)
         {
             var policy = turn.ToolPolicy;
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
@@ -149,7 +172,7 @@ namespace Parley.Core.Claude
             {
                 "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
-                "--permission-mode", mode, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", json,
+                "--permission-mode", launch.Mode, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", json,
                 "--disable-slash-commands"
             };
 
@@ -168,7 +191,7 @@ namespace Parley.Core.Claude
             var settingsJson = ClaudeWire.Serialize(settings);
             AddOption(arguments, "--settings", settingsJson);
             var fork = turn.Session.ForkBackendSessionId;
-            AddOption(arguments, "--resume", fork ?? _sessionId);
+            AddOption(arguments, "--resume", fork ?? launch.SessionId);
             if (fork is not null)
             {
                 arguments.Add("--fork-session");
@@ -177,7 +200,13 @@ namespace Parley.Core.Claude
 
             AddOption(arguments, "--model", _options.Model);
             AddOption(arguments, "--effort", _options.Effort);
-            AddOption(arguments, "--tools", policy is null ? _options.ToolNames : string.Empty);
+            var toolNames = policy is null || policy.UseLegacyPermissionModes ? _options.ToolNames : string.Empty;
+            AddOption(arguments, "--tools", toolNames);
+            if (turn.Mode == PermissionMode.BypassPermissions)
+            {
+                arguments.Add("--allow-dangerously-skip-permissions");
+            }
+
             return arguments;
         }
 
@@ -189,7 +218,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task InitializeAsync(ClaudeTransport transport, SdkMcpBridge.Binding bridge, CancellationToken token)
+        private async Task<JObject?> InitializeAsync(ClaudeTransport transport, SdkMcpBridge.Binding bridge, CancellationToken token)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
@@ -207,7 +236,7 @@ namespace Parley.Core.Claude
                         case "control_response" when message["response"] is JObject reply && (string?)reply["request_id"] == id:
                             if ((string?)reply["subtype"] == "success")
                             {
-                                return;
+                                return reply["response"] as JObject;
                             }
 
                             throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
@@ -241,6 +270,9 @@ namespace Parley.Core.Claude
             PermissionMode.Manual => "default",
             PermissionMode.AcceptEdits => "acceptEdits",
             PermissionMode.Plan => "plan",
+            PermissionMode.Auto => "auto",
+            PermissionMode.DontAsk => "dontAsk",
+            PermissionMode.BypassPermissions => "bypassPermissions",
             _ => throw new AgentBackendException("unsupported_permission_mode", "This Claude permission mode is unavailable.")
         };
 
