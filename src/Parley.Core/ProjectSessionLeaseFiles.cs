@@ -6,8 +6,10 @@ namespace Parley.Core
 {
     internal sealed class ProjectSessionLeaseFiles
     {
+        private readonly string _projectDirectory;
         private readonly string _activePath;
         private readonly IStorageFileSystem _fileSystem;
+        private readonly Guid? _sessionId;
 
         public string DirectoryPath { get; }
 
@@ -16,16 +18,38 @@ namespace Parley.Core
         public string TurnLockPath { get; }
 
         public ProjectSessionLeaseFiles(string projectRoot, IStorageFileSystem fileSystem)
+            : this(Path.Combine(projectRoot, ".parley"), fileSystem, null)
         {
+        }
+
+        private ProjectSessionLeaseFiles(string projectDirectory, IStorageFileSystem fileSystem, Guid? sessionId)
+        {
+            _projectDirectory = projectDirectory;
             _fileSystem = fileSystem;
-            DirectoryPath = Path.Combine(projectRoot, ".parley");
+            _sessionId = sessionId;
+            DirectoryPath = sessionId is Guid id ? SessionDirectory(id) : projectDirectory;
             GatePath = Path.Combine(DirectoryPath, "session.lock");
             TurnLockPath = Path.Combine(DirectoryPath, "turn.lock");
             _activePath = Path.Combine(DirectoryPath, "active-session");
         }
 
+        public ProjectSessionLeaseFiles ForSession(Guid sessionId) =>
+            new(_projectDirectory, _fileSystem, sessionId);
+
         public SessionLeaseInfo? Read()
         {
+            if (_sessionId is Guid sessionId)
+            {
+                try
+                {
+                    return ReadSession(sessionId);
+                }
+                catch (FileNotFoundException)
+                {
+                    return null;
+                }
+            }
+
             string active;
             try
             {
@@ -36,17 +60,14 @@ namespace Parley.Core
                 return null;
             }
 
-            var id = ParseId(active);
-            var path = LeasePath(id);
-            var generation = _fileSystem.ReadAllText(path);
-            return new SessionLeaseInfo(id, ParseId(generation));
+            return ReadSession(ParseId(active));
         }
 
         public void Publish(SessionLeaseInfo lease, SessionLeaseInfo? previous)
         {
             var path = LeasePath(lease.SessionId);
             ReplaceText(path, lease.Generation);
-            if (previous?.SessionId != lease.SessionId)
+            if (_sessionId is null && previous?.SessionId != lease.SessionId)
             {
                 ReplaceText(_activePath, lease.SessionId);
             }
@@ -54,9 +75,20 @@ namespace Parley.Core
 
         public void Clear(SessionLeaseInfo lease)
         {
-            _fileSystem.DeleteFile(_activePath);
+            if (_sessionId is null)
+            {
+                _fileSystem.DeleteFile(_activePath);
+            }
+
             var path = LeasePath(lease.SessionId);
             _fileSystem.DeleteFile(path);
+        }
+
+        private SessionLeaseInfo ReadSession(Guid sessionId)
+        {
+            var path = LeasePath(sessionId);
+            var generation = _fileSystem.ReadAllText(path);
+            return new SessionLeaseInfo(sessionId, ParseId(generation));
         }
 
         public string OwnerPath(SessionLeaseInfo lease)
@@ -72,7 +104,7 @@ namespace Parley.Core
         }
 
         private string SessionDirectory(Guid sessionId) =>
-            Path.Combine(DirectoryPath, "sessions", sessionId.ToString("D"));
+            Path.Combine(_projectDirectory, "sessions", sessionId.ToString("D"));
 
         private static Guid ParseId(string value)
         {
