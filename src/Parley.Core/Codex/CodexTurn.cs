@@ -16,6 +16,7 @@ namespace Parley.Core.Codex
         private readonly IAgentSink _sink;
         private readonly CodexEventMapper _mapper;
         private readonly SessionToolPolicy? _policy;
+        private readonly bool _governed;
         private readonly CodexPendingApprovals _approvals = new();
         private readonly TaskCompletionSource<Exception> _dispatchFailure = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private Task _dispatch = Task.CompletedTask;
@@ -24,11 +25,12 @@ namespace Parley.Core.Codex
         private int _startId;
         private string? _failureCode;
 
-        public CodexTurn(CodexRpc rpc, IAgentSink sink, SessionToolPolicy? policy)
+        public CodexTurn(CodexRpc rpc, IAgentSink sink, (SessionToolPolicy? Policy, bool Governed) execution)
         {
             _rpc = rpc;
             _sink = sink;
-            _policy = policy;
+            _policy = execution.Policy;
+            _governed = execution.Governed;
             _mapper = new CodexEventMapper(sink);
         }
 
@@ -296,7 +298,7 @@ namespace Parley.Core.Codex
         private async Task<ApprovalDecision> DecideAsync(DispatchMessage dispatch, PermissionMode mode, CancellationToken token)
         {
             var decision = new ApprovalDecision(false);
-            if (CodexApprovals.CanApprove(dispatch.Method, mode, _policy is not null))
+            if (CodexApprovals.CanApprove(dispatch.Method, mode, _governed))
             {
                 var itemId = (string?)dispatch.Parameters["itemId"];
                 var item = _mapper.FindItem(itemId);

@@ -159,7 +159,7 @@ namespace Parley.Core.OpenAi
             }
         }
 
-        public JArray Fit(string systemPrompt, JArray? tools, (int Window, int MaxTokens) limits)
+        public (JArray Messages, int EstimatedTokens) Fit(string systemPrompt, JArray? tools, (int Window, int MaxTokens) limits)
         {
             var system = Message("system", systemPrompt);
             var fixedTokens = Tokens(system) + (int)((tools?.ToString(Formatting.None).Length ?? 0) / _charsPerToken);
@@ -223,7 +223,7 @@ namespace Parley.Core.OpenAi
                 removed += group.Count;
             }
 
-            return result;
+            return (result, fixedTokens + estimate);
         }
 
         private int Tokens(JToken message)

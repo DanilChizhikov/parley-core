@@ -92,9 +92,10 @@ namespace Parley.Core
                 TurnFinished result;
                 await using (heartbeat.ConfigureAwait(false))
                 {
-                    result = metadata is not null && request.ToolPolicy is null && Codex.CodexGovernance.IsMarked(metadata)
-                        ? new TurnFinished(turnId, TurnStatus.Failed, "codex_governed_policy_required")
-                        : await RunBackendAsync(request, sink, (lifetime.Token, deadline.Token)).ConfigureAwait(false);
+                    var error = MissingPolicyCode(metadata, request.ToolPolicy);
+                    result = error is null
+                        ? await RunBackendAsync(request, sink, (lifetime.Token, deadline.Token)).ConfigureAwait(false)
+                        : new TurnFinished(turnId, TurnStatus.Failed, error);
                 }
 
                 await sink.FinishAsync(result).ConfigureAwait(false);
@@ -116,6 +117,21 @@ namespace Parley.Core
         public bool CancelTurn() => Volatile.Read(ref _activeTurn)?.Request(false) == true;
 
         public bool ForceStopTurn() => Volatile.Read(ref _activeTurn)?.Request(true) == true;
+
+        private static string? MissingPolicyCode(SessionMetadata? metadata, SessionToolPolicy? policy)
+        {
+            if (metadata is null || policy is not null)
+            {
+                return null;
+            }
+
+            if (Codex.CodexGovernance.IsMarked(metadata))
+            {
+                return "codex_governed_policy_required";
+            }
+
+            return Codex.CodexBackend.HasNativeToolPolicy(metadata) ? "codex_native_policy_required" : null;
+        }
 
         public ValueTask DisposeAsync()
         {

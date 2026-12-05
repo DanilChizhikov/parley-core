@@ -110,6 +110,41 @@ public sealed class SessionOwnershipTests
     }
 
     [TestMethod]
+    public async Task SessionScopedTurnsRunConcurrentlyAndTakeoverOnlyCancelsItsOwnTurn()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var request = CreateRequest() with { UseSessionScopedLease = true };
+        var first = await _store.CreateAsync(request, token);
+        var second = await _store.CreateAsync(request, token);
+        var other = new ProjectSessionStore(_store, new OperatingSystemSessionFileLocks());
+        await using var firstOwner = await _project.AcquireAsync(first.Id, token);
+        await using var secondOwner = await other.AcquireAsync(second.Id, token);
+        await using var reader = await other.AcquireAsync(first.Id, token);
+        firstOwner.Metadata.Configuration.UseSessionScopedLease.Should().BeTrue();
+        reader.IsWritable.Should().BeFalse();
+        var firstBackend = new WaitingBackend();
+        var secondBackend = new WaitingBackend();
+        await using var firstSession = new AgentSession(firstBackend, Substitute.For<ISessionHost>(), firstOwner.CreateBinding());
+        await using var secondSession = new AgentSession(secondBackend, Substitute.For<ISessionHost>(), secondOwner.CreateBinding());
+        var firstTurn = new TurnRequest("first", first.CreateContext());
+        var secondTurn = new TurnRequest("second", second.CreateContext());
+        var firstWork = firstSession.RunTurnAsync(firstTurn, token);
+        var secondWork = secondSession.RunTurnAsync(secondTurn, token);
+        await Task.WhenAll(firstBackend.Entered.Task, secondBackend.Entered.Task).WaitAsync(token);
+
+        await using var replacement = await other.TakeoverAsync(reader.ActiveLease!, token);
+        await firstBackend.Cancelled.Task.WaitAsync(token);
+        await secondOwner.EnsureWritableAsync(token);
+        secondBackend.Cancelled.Task.IsCompleted.Should().BeFalse();
+        secondSession.CancelTurn().Should().BeTrue();
+        Func<Task> finishFirst = () => firstWork;
+        await finishFirst.Should().ThrowAsync<SessionOwnershipException>();
+        await secondWork.WaitAsync(token);
+        replacement.IsWritable.Should().BeTrue();
+    }
+
+    [TestMethod]
     public async Task DifferentProjectRootsAcquireIndependently()
     {
         var token = CancellationToken.None;

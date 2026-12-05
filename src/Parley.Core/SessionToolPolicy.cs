@@ -17,6 +17,8 @@ namespace Parley.Core
 
         public bool UnityGranted { get; init; }
 
+        public bool UseLegacyPermissionModes { get; init; }
+
         internal SessionAccess Access => _access;
 
         internal ToolPathBoundary Paths { get; }
@@ -60,6 +62,8 @@ namespace Parley.Core
                 case PermissionMode.AcceptEdits:
                 case PermissionMode.Plan:
                     return;
+                case PermissionMode.Auto or PermissionMode.BypassPermissions or PermissionMode.DontAsk when UseLegacyPermissionModes:
+                    return;
                 case PermissionMode.FullAuto:
                     if (_executor is IWorktreeToolExecutor worktree && HasWorktreeCapability() &&
                         await worktree.VerifyWorktreeAsync(_access.Metadata, cancellationToken).ConfigureAwait(false))
@@ -94,7 +98,8 @@ namespace Parley.Core
             }
 
             if ((tool.RequiresUnityGrant && !UnityGranted) ||
-                (turn.Mode == PermissionMode.Plan && (tool.RequiresUnityGrant || tool.Effect is not (ToolEffect.Read or ToolEffect.UserInput))))
+                (turn.Mode == PermissionMode.Plan && (tool.RequiresUnityGrant || tool.Effect is not (ToolEffect.Read or ToolEffect.UserInput))) ||
+                (turn.Mode == PermissionMode.DontAsk && tool.Effect != ToolEffect.Read))
             {
                 return Failure(call, "The session policy denied this tool call.");
             }
@@ -217,8 +222,10 @@ namespace Parley.Core
             return false;
         }
 
-        private static bool RequiresApproval(PermissionMode mode, ToolEffect effect) =>
-            effect == ToolEffect.UserInput || mode == PermissionMode.Manual ||
+        private bool RequiresApproval(PermissionMode mode, ToolEffect effect) =>
+            effect == ToolEffect.UserInput ||
+            (mode == PermissionMode.Manual && (!UseLegacyPermissionModes || effect != ToolEffect.Read)) ||
+            (mode == PermissionMode.Auto && effect != ToolEffect.Read) ||
             (mode == PermissionMode.AcceptEdits && effect is not (ToolEffect.Read or ToolEffect.Edit));
 
         private static ToolCompleted Failure(ToolCall call, string message) => new(call.Id, message, true);

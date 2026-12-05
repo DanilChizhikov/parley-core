@@ -29,6 +29,8 @@ namespace Parley.Core.OpenAi
         public string AssistantText => _textTools ? _raw.ToString() : Text;
         public long PromptTokens { get; private set; }
         public long CompletionTokens { get; private set; }
+        public long CachedTokens { get; private set; }
+        public long ReasoningTokens { get; private set; }
         public bool HasUsage { get; private set; }
         public bool HasChoice { get; private set; }
 
@@ -38,6 +40,8 @@ namespace Parley.Core.OpenAi
             {
                 PromptTokens = (long?)usage["prompt_tokens"] ?? PromptTokens;
                 CompletionTokens = (long?)usage["completion_tokens"] ?? CompletionTokens;
+                CachedTokens = (long?)usage["prompt_tokens_details"]?["cached_tokens"] ?? CachedTokens;
+                ReasoningTokens = (long?)usage["completion_tokens_details"]?["reasoning_tokens"] ?? ReasoningTokens;
                 HasUsage = true;
             }
 

@@ -53,13 +53,13 @@ namespace Parley.Core
 
             lock (_disposalLock)
             {
-                _disposal ??= _project.ReleaseAsync(ActiveLease, _owner);
+                _disposal ??= _project.ReleaseAsync(this, ActiveLease, _owner);
                 return new ValueTask(_disposal);
             }
         }
 
         internal ValueTask<IDisposable> LockTurnAsync(CancellationToken cancellationToken) =>
-            _project.LockTurnAsync(cancellationToken);
+            _project.LockTurnAsync(Metadata, cancellationToken);
 
         internal void ThrowIfReadOnly()
         {

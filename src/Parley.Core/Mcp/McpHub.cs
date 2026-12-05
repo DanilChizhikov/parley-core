@@ -33,7 +33,7 @@ namespace Parley.Core.Mcp
         public static async Task<McpHub> ActivateAsync(
             McpConfiguration configuration, McpActivation activation, CancellationToken cancellationToken)
         {
-            if (activation.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits) ||
+            if (activation.Mode is not (PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Auto or PermissionMode.BypassPermissions) ||
                 string.IsNullOrWhiteSpace(activation.WorkingDirectory))
             {
                 throw new AgentBackendException("mcp_activation_denied", "The session mode does not allow MCP activation.");
@@ -60,7 +60,7 @@ namespace Parley.Core.Mcp
         {
             var call = invocation.Call;
             if (Volatile.Read(ref _disposed) == 0 &&
-                invocation.Mode is PermissionMode.Manual or PermissionMode.AcceptEdits &&
+                invocation.Mode is PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Auto or PermissionMode.BypassPermissions &&
                 string.Equals(invocation.Session.WorkingDirectory, _workingDirectory, StringComparison.Ordinal) &&
                 _tools.TryGetValue(call.Name, out var tool))
             {
