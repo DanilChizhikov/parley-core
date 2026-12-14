@@ -20,6 +20,7 @@ namespace Parley.Core.Claude
 
         private Task _mapped = Task.CompletedTask;
         private bool _rateLimited;
+        private bool _authenticationFailed;
 
         internal ClaudeTurn(ClaudeTransport transport, IAgentSink sink, ToolPolicy policy)
         {
@@ -58,6 +59,11 @@ namespace Parley.Core.Claude
                                 throw new AgentBackendException("claude_rate_limited", "Claude reached its rate limit.");
                             }
 
+                            if (_authenticationFailed && (bool?)message["is_error"] == true)
+                            {
+                                throw new AgentBackendException("claude_auth_required", "Claude authentication is required.");
+                            }
+
                             return message;
                         case "control_response":
                             break;
@@ -74,6 +80,7 @@ namespace Parley.Core.Claude
                             break;
                         case "assistant" or "user" or "stream_event":
                             CanReplay = false;
+                            _authenticationFailed |= (string?)message["error"] is "authentication_failed" or "oauth_org_not_allowed";
                             _mapped = MapAfterAsync(_mapped, message, token);
                             break;
                         default:

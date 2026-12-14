@@ -6,6 +6,26 @@ namespace Parley.Core
 {
     internal static class ToolJson
     {
+        internal static JObject? TryParseObject(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            try
+            {
+                return ParseObject(json!);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        internal static string? Text(JToken? value) =>
+            value is JValue { Type: JTokenType.String, Value: string text } ? text : null;
+
         internal static JObject ParseObject(string json)
         {
             using var text = new StringReader(json);
