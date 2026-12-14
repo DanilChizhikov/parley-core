@@ -528,6 +528,72 @@ public sealed class ClaudeCodeTests
         Assert.IsFalse(runner.Process.McpWasError);
     }
 
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task PlanPreservesQuestionsAndMapsOnlySubmittedAnswers(bool legacy)
+    {
+        const string input = """
+            {"questions":[{"id":"a","question":"First?"},{"id":"b","question":"Second?","multiSelect":true},
+                {"question":"Third?"},{"id":"d","question":"Skipped?"}]}
+            """;
+        const string byId = """{"answers":{"a":"One","b":["Two","Other"],"Third?":"Free text"}}""";
+        const string byPrompt = """{"answers":{"First?":"One","Second?":["Two","Other"],"Third?":"Free text"}}""";
+        var decision = new ApprovalDecision(true, legacy ? byPrompt : byId);
+        var call = new ToolCall("q", "AskUserQuestion", input);
+        var (response, approval) = await ReplayPlanRequestAsync(call, decision, legacy);
+
+        Assert.AreEqual(call.Name, approval?.Name);
+        Assert.AreEqual("allow", (string?)response["behavior"]);
+        var updated = response["updatedInput"];
+        var original = JObject.Parse(input);
+        var expected = JObject.Parse(byPrompt);
+        Assert.IsTrue(JToken.DeepEquals(original["questions"], updated?["questions"]));
+        Assert.IsTrue(JToken.DeepEquals(expected["answers"], updated?["answers"]));
+    }
+
+    [TestMethod]
+    [DataRow("ExitPlanMode", true)]
+    [DataRow("AskUserQuestion", true)]
+    [DataRow("Bash", false)]
+    [DataRow("mcp__parley__unknown", false)]
+    public async Task PlanForwardsOnlyInteractiveApprovalsAndHonorsDenial(string tool, bool forwarded)
+    {
+        var call = new ToolCall("control", tool, "{}");
+        var decision = new ApprovalDecision(false);
+        var (response, approval) = await ReplayPlanRequestAsync(call, decision, false);
+
+        Assert.AreEqual("deny", (string?)response["behavior"]);
+        Assert.AreEqual(forwarded ? tool : null, approval?.Name);
+        Assert.AreEqual(tool == "ExitPlanMode", approval?.IsPlanReview == true);
+    }
+
+    private static async Task<(JObject Response, ToolCall? Approval)> ReplayPlanRequestAsync(
+        ToolCall call, ApprovalDecision decision, bool legacy)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.Control = call;
+        var host = new ReplayHost { Decision = decision };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = !legacy };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var registry = new ToolRegistry();
+        var executor = Substitute.For<IBoundedToolExecutor>();
+        var policy = new SessionToolPolicy(stored.Owner, registry, executor) { UseLegacyPermissionModes = legacy };
+        var context = stored.Owner.Metadata.CreateContext();
+        var request = new TurnRequest("Plan", context, PermissionMode.Plan) { ToolPolicy = policy };
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status, result.ErrorCode);
+        Assert.IsNotNull(runner.Process.ControlResponse);
+        var approval = host.Events.OfType<ApprovalRequested>().SingleOrDefault();
+        return (runner.Process.ControlResponse, approval?.Call);
+    }
+
     private sealed class GovernedRunner(ReplayRunner process) : IGovernedClaudeRunner
     {
         public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken) =>
@@ -570,6 +636,8 @@ public sealed class ClaudeCodeTests
 
     private sealed class ReplayHost : ISessionHost
     {
+        public ApprovalDecision? Decision { get; init; }
+
         public bool WaitForDecision { get; init; }
 
         public bool Approve { get; init; }
@@ -592,7 +660,7 @@ public sealed class ClaudeCodeTests
                 await Task.Delay(Timeout.Infinite, cancellationToken);
             }
 
-            return new ApprovalDecision(Approve);
+            return Decision ?? new ApprovalDecision(Approve);
         }
     }
 
@@ -620,6 +688,10 @@ public sealed class ClaudeCodeTests
         public bool Interrupted { get; private set; }
 
         public bool Disposed { get; private set; }
+
+        public ToolCall? Control { get; set; }
+
+        public JObject? ControlResponse { get; private set; }
 
         public bool CheckToolPolicy { get; set; }
 
@@ -687,6 +759,24 @@ public sealed class ClaudeCodeTests
             else if (subtype == "interrupt")
             {
                 Interrupted = true;
+            }
+            else if ((string?)command["type"] == "user" && Control is { } call)
+            {
+                var request = new JObject
+                {
+                    ["subtype"] = "can_use_tool",
+                    ["tool_name"] = call.Name,
+                    ["tool_use_id"] = call.Id,
+                    ["input"] = JObject.Parse(call.ArgumentsJson)
+                };
+                var message = new JObject { ["type"] = "control_request", ["request_id"] = "control", ["request"] = request };
+                var json = message.ToString(Newtonsoft.Json.Formatting.None);
+                _output.Send(json);
+            }
+            else if ((string?)command["response"]?["request_id"] == "control")
+            {
+                ControlResponse = (JObject?)command["response"]?["response"];
+                _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
             }
             else if ((string?)command["type"] == "user")
             {
