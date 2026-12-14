@@ -9,5 +9,8 @@ namespace Parley.Core
         public long ReasoningTokens { get; init; }
 
         public bool InputIncludesCachedTokens { get; init; }
+
+        public long UncachedInputTokens() =>
+            InputIncludesCachedTokens ? System.Math.Max(0, InputTokens - CacheReadTokens) : InputTokens;
     }
 }

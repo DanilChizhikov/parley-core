@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace Parley.Core.Claude
@@ -17,6 +19,21 @@ namespace Parley.Core.Claude
             "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
             "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_FOUNDRY_BASE_URL",
             "CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID", "CLAUDE_CONFIG_DIR"
+        };
+
+        private static readonly string[] CliSettingKeys =
+        {
+            "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod", "forceLoginOrgUUID"
+        };
+
+        private static readonly string[] CliEnvironmentPrefixes =
+        {
+            "ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_", "GOOGLE_", "CLOUD_ML_"
+        };
+
+        private static readonly string[] CliEnvironmentNames =
+        {
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "CLAUDE_CODE_OAUTH_TOKEN"
         };
 
         internal Dictionary<string, string?> Variables { get; } = new Dictionary<string, string?>(StringComparer.Ordinal);
@@ -49,6 +66,8 @@ namespace Parley.Core.Claude
             switch (profile.Method)
             {
                 case ClaudeAuthMethod.CliDefault:
+                    auth.ImportCliSettings(profile.ConfigDirectory);
+                    break;
                 case ClaudeAuthMethod.Subscription:
                 case ClaudeAuthMethod.Console:
                 case ClaudeAuthMethod.Sso:
@@ -91,6 +110,81 @@ namespace Parley.Core.Claude
             }
 
             return auth;
+        }
+
+        // The CLI runs with --setting-sources "", so carry over only the sign-in and model choices of the user's settings.
+        private void ImportCliSettings(string? configDirectory)
+        {
+            var user = ReadCliSettings(configDirectory);
+            if (user is null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < CliSettingKeys.Length; i++)
+            {
+                var key = CliSettingKeys[i];
+                if (user[key] is JValue { Type: JTokenType.String } value)
+                {
+                    Settings[key] = value.DeepClone();
+                }
+            }
+
+            if (user["availableModels"] is JArray models)
+            {
+                Settings["availableModels"] = models.DeepClone();
+            }
+
+            if (user["env"] is JObject environment)
+            {
+                var imported = new JObject();
+                foreach (var variable in environment.Properties())
+                {
+                    if (variable.Value.Type == JTokenType.String && IsCliEnvironment(variable.Name))
+                    {
+                        imported[variable.Name] = variable.Value.DeepClone();
+                    }
+                }
+
+                if (imported.Count > 0)
+                {
+                    Settings["env"] = imported;
+                }
+            }
+        }
+
+        private static JObject? ReadCliSettings(string? configDirectory)
+        {
+            var directory = string.IsNullOrWhiteSpace(configDirectory)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude")
+                : configDirectory!;
+            try
+            {
+                var path = Path.Combine(directory, "settings.json");
+                return File.Exists(path) ? JObject.Parse(File.ReadAllText(path)) : null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+            {
+                return null;
+            }
+        }
+
+        private static bool IsCliEnvironment(string name)
+        {
+            if (Array.IndexOf(CliEnvironmentNames, name) >= 0)
+            {
+                return true;
+            }
+
+            for (var i = 0; i < CliEnvironmentPrefixes.Length; i++)
+            {
+                if (name.StartsWith(CliEnvironmentPrefixes[i], StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private async Task ConfigureBedrockAsync(ClaudeAuthProfile profile, SecretLookup lookup)

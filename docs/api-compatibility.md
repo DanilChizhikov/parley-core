@@ -36,6 +36,18 @@ Codex publishes ordered plan snapshots as `CodexPlanUpdated`. A successfully com
 
 Run the included reference backend with `dotnet run --project src/Parley.Console -- hello`. Pass `--approve` before the prompt to allow the reference tool. The tool displays the result of a single approval decision.
 
+## Shared chat data
+
+`ToolQuestion.Parse` reads question text, IDs and choices. Hosts retain their own answer format.
+`ToolPlan.Parse` returns a Markdown plan or a list of steps. A missing or malformed plan returns null,
+while an empty list clears previous steps. Call these parsers with complete tool input.
+`UsageReported.UncachedInputTokens()` excludes cache reads when the provider includes them.
+`PlanLimitWindow.RemainingPercent(now)` returns a value between 0 and 100 and accounts for resets.
+
+`Parley.Core.Diffs.LineDiff` splits and compares text using a bounded Myers search. Changed lines
+have one-based line numbers with zero for the missing side. Hunk ranges use inclusive zero-based
+indices into the comparison result. Hosts supply their own headers, row limits and rendering.
+
 ## Claude Code adapter API
 
 `Parley.Core.Claude.ClaudeCodeBackend` implements `IAgentBackend` with an injected `IProcessRunner`, `ClaudeOptions` and optional `ISecretStore`. It reuses a native process for sequential turns with the same session, working directory and permission mode. Supply `SessionContext.BackendSessionId` to resume a native conversation. A failed native turn is reported to the host and is safe to retry only when the caller can establish that the earlier turn had no side effects.
