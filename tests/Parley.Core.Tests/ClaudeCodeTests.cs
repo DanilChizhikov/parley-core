@@ -499,6 +499,35 @@ public sealed class ClaudeCodeTests
         }
     }
 
+    [TestMethod]
+    [DataRow(PermissionMode.Manual, "default", "allow")]
+    [DataRow(PermissionMode.AcceptEdits, "acceptEdits", "allow")]
+    [DataRow(PermissionMode.Plan, "plan", "deny")]
+    public async Task NativeToolsPreserveTheRegistryAndMode(PermissionMode mode, string expectedMode, string permission)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        var host = new ReplayHost { Approve = true };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", ToolEffect.Read, mode);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        var arguments = runner.Request!.Arguments;
+        var modeIndex = arguments.ToList().IndexOf("--permission-mode");
+        Assert.IsTrue(modeIndex >= 0);
+        Assert.AreEqual(expectedMode, arguments[modeIndex + 1]);
+        Assert.IsFalse(arguments.Contains("--tools="));
+        Assert.AreEqual(permission, runner.Process.Permission);
+        Assert.IsFalse(runner.Process.McpWasError);
+    }
+
     private sealed class GovernedRunner(ReplayRunner process) : IGovernedClaudeRunner
     {
         public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken) =>

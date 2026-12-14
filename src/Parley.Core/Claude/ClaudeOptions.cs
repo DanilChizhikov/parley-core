@@ -16,6 +16,8 @@ namespace Parley.Core.Claude
 
         public string? ToolNames { get; init; }
 
+        public bool UseNativeToolPolicy { get; init; }
+
         public IReadOnlyList<string>? RequestApprovalForTools { get; init; }
     }
 }

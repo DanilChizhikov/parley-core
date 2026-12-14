@@ -11,7 +11,8 @@ namespace Parley.Core.Claude
         private readonly ClaudeTransport _transport;
         private readonly IAgentSink _sink;
         private readonly PermissionMode _mode;
-        private readonly SessionToolPolicy? _policy;
+        private readonly bool _nativeTools;
+        private readonly bool _hasPolicy;
         private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
@@ -27,7 +28,8 @@ namespace Parley.Core.Claude
             _transport = transport;
             _sink = sink;
             _mode = policy.Mode;
-            _policy = policy.Bridge.Policy;
+            _nativeTools = policy.NativeTools;
+            _hasPolicy = policy.Bridge.Policy is not null;
             _bridge = new SdkMcpBridge(policy.Bridge, sink, policy.Mode);
             _mapper = new ClaudeStreamMapper(sink);
         }
@@ -117,15 +119,15 @@ namespace Parley.Core.Claude
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
-                    case "can_use_tool" when _policy is not null &&
-                        (_policy.UseLegacyPermissionModes == false || IsMcpTool(control.Body)):
+                    case "can_use_tool" when _hasPolicy && (!_nativeTools || IsMcpTool(control.Body)):
                         var authorized = _bridge.IsGovernedMcpTool((string?)control.Body["tool_name"]);
                         var requestInput = control.Body["input"] as JObject ?? new JObject();
                         var forwarding = new ApprovalDecision(authorized);
                         var outcome = ClaudeWire.Permission(forwarding, requestInput);
                         response = ClaudeWire.Reply(control.Id, outcome);
                         break;
-                    case "can_use_tool" when _mode is PermissionMode.Plan or PermissionMode.DontAsk:
+                    case "can_use_tool" when _mode == PermissionMode.DontAsk ||
+                        (_mode == PermissionMode.Plan && (string?)control.Body["tool_name"] is not ("AskUserQuestion" or "ExitPlanMode")):
                         var denial = new JObject
                         {
                             ["behavior"] = "deny",
@@ -139,12 +141,12 @@ namespace Parley.Core.Claude
                         var input = control.Body["input"] as JObject ?? new JObject();
                         var arguments = ClaudeWire.Serialize(input);
                         var toolId = (string?)control.Body["tool_use_id"] ?? control.Id;
-                        var call = new ToolCall(toolId, name, arguments);
+                        var call = new ToolCall(toolId, name, arguments) { IsPlanReview = name == "ExitPlanMode" };
                         var approval = _mode == PermissionMode.BypassPermissions &&
                             name is not ("AskUserQuestion" or "EnterPlanMode" or "ExitPlanMode")
                             ? new ApprovalDecision(true)
                             : await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
-                        var permission = ClaudeWire.Permission(approval, input);
+                        var permission = ClaudeWire.Permission(approval, input, name);
                         response = ClaudeWire.Reply(control.Id, permission);
                         break;
                     case "mcp_message":
@@ -199,7 +201,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        internal sealed record ToolPolicy(PermissionMode Mode, SdkMcpBridge.Binding Bridge);
+        internal sealed record ToolPolicy(PermissionMode Mode, SdkMcpBridge.Binding Bridge, bool NativeTools);
 
         private sealed record ControlRequest(string Id, JObject Body, Task After);
 
