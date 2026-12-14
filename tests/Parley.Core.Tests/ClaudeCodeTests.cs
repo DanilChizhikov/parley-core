@@ -296,6 +296,121 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow(ClaudeAuthMethod.CliDefault, true)]
+    [DataRow(ClaudeAuthMethod.Subscription, false)]
+    public async Task CliSignInCarriesOnlyUserSignInSettings(ClaudeAuthMethod method, bool imported)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "parley-claude-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, "settings.json"), """
+                {
+                  "apiKeyHelper": "/opt/key-helper.sh",
+                  "availableModels": ["claude-opus-4-6", "claude-sonnet-5"],
+                  "permissions": { "allow": ["Bash"] },
+                  "hooks": { "Stop": [] },
+                  "env": {
+                    "ANTHROPIC_BASE_URL": "https://gateway.example",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+                    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+                    "BASH_MAX_OUTPUT_LENGTH": "1000"
+                  }
+                }
+                """);
+
+            var settings = await ReadLaunchSettingsAsync(new ClaudeAuthProfile { Method = method, ConfigDirectory = folder });
+
+            settings["permissions"].Should().BeNull();
+            settings["hooks"].Should().BeNull();
+            settings["disableAllHooks"]!.Value<bool>().Should().BeTrue();
+            if (!imported)
+            {
+                settings.Properties().Select(property => property.Name).Should().Equal("disableAllHooks");
+                return;
+            }
+
+            settings["apiKeyHelper"]!.Value<string>().Should().Be("/opt/key-helper.sh");
+            settings["availableModels"]!.Values<string>().Should().Equal("claude-opus-4-6", "claude-sonnet-5");
+            var environment = (JObject)settings["env"]!;
+            environment.Properties().Select(property => property.Name).Should().BeEquivalentTo(
+                "ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY");
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("{ not json")]
+    public async Task CliSignInStartsWithoutReadableUserSettings(string? content)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "parley-claude-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            if (content is not null)
+            {
+                await File.WriteAllTextAsync(Path.Combine(folder, "settings.json"), content);
+            }
+
+            var profile = new ClaudeAuthProfile { Method = ClaudeAuthMethod.CliDefault, ConfigDirectory = folder };
+            var settings = await ReadLaunchSettingsAsync(profile);
+
+            settings.Properties().Select(property => property.Name).Should().Equal("disableAllHooks");
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReportsFailedSignInAsAuthenticationRequired()
+    {
+        var process = new RecoveryProcess(null, output =>
+        {
+            output.Send("""
+                {"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Failed to authenticate"}]}}
+                """);
+            output.Send("""{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate"}""");
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var host = new ReplayHost();
+        var backend = new ClaudeCodeBackend(runner, new ClaudeOptions("claude"));
+        await using var session = new AgentSession(backend, host);
+        var request = new TurnRequest("hello", new SessionContext(Guid.NewGuid(), "/project"));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        finished.Status.Should().Be(TurnStatus.Failed);
+        finished.ErrorCode.Should().Be("claude_auth_required");
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event);
+        events.OfType<BackendNotice>().Should().Contain(notice => notice.Code == "claude_auth_required");
+    }
+
+    private static async Task<JObject> ReadLaunchSettingsAsync(ClaudeAuthProfile authentication)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude") { Authentication = authentication };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, new ReplayHost());
+        var request = new TurnRequest("hello", new SessionContext(Guid.NewGuid(), "/project"));
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        var argument = runner.Request!.Arguments.Single(item => item.StartsWith("--settings=", StringComparison.Ordinal));
+        return JObject.Parse(argument["--settings=".Length..]);
+    }
+
+    [TestMethod]
     [DataRow(PermissionMode.Plan, 0)]
     [DataRow(PermissionMode.Manual, 1)]
     public async Task ControlRequestsRespectPermissionMode(PermissionMode mode, int expectedInvocations)
