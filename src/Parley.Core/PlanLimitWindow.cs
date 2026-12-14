@@ -6,6 +6,18 @@ namespace Parley.Core
 {
     public sealed record PlanLimitWindow(double UsedPercent, DateTimeOffset? ResetsAt)
     {
+        public bool IsReset(DateTimeOffset now) => ResetsAt <= now;
+
+        public double RemainingPercent(DateTimeOffset now)
+        {
+            if (IsReset(now))
+            {
+                return 100d;
+            }
+
+            return double.IsFinite(UsedPercent) ? Math.Clamp(100d - UsedPercent, 0d, 100d) : 0d;
+        }
+
         internal static PlanLimitWindow? Read(double? usedPercent, JToken? reset)
         {
             if (usedPercent is not >= 0 || double.IsInfinity(usedPercent.Value))
