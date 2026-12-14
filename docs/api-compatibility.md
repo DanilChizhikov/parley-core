@@ -54,6 +54,8 @@ indices into the comparison result. Hosts supply their own headers, row limits a
 
 `ClaudeAuthProfile` describes credential references and provider configuration. `ClaudeAuthCommands` provides status and delegates interactive authentication to `IClaudeInteractiveHost`. `IClaudeToolBridge` optionally supplies host tools over the native SDK MCP protocol. Host tools require an approval before invocation. Existing C01 signatures are unchanged.
 
+Set `ClaudeOptions.UseNativeToolPolicy` for interactive CLI sessions that combine native tools with the host registry. Manual, Accept Edits and Plan delegate native tool permissions to the CLI. The host still controls registered MCP tools. Plan forwards questions and plan reviews to the host. This option defaults to false and does not apply to Full-auto.
+
 ## Tool policy
 
 Create a `ToolRegistry` from `IToolProvider` definitions, build a `SessionToolPolicy` with the owning `SessionAccess` and a trusted `IBoundedToolExecutor`, and set `TurnRequest.ToolPolicy`. Use that same access to bind the `AgentSession` journal. The registry snapshots tool definitions and rejects duplicate names. The dispatcher publishes tool start and completion events and uses the existing approval protocol.

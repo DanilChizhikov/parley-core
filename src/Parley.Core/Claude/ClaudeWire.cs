@@ -59,7 +59,7 @@ namespace Parley.Core.Claude
             }
         };
 
-        internal static JObject Permission(ApprovalDecision decision, JObject original)
+        internal static JObject Permission(ApprovalDecision decision, JObject original, string? tool = null)
         {
             if (!decision.Allowed)
             {
@@ -70,6 +70,26 @@ namespace Parley.Core.Claude
             try
             {
                 input = decision.UpdatedArgumentsJson is { } adjusted ? JObject.Parse(adjusted) : original;
+                if (tool == "AskUserQuestion" && original["questions"] is JArray questions && input["answers"] is JObject answers)
+                {
+                    var mapped = new JObject();
+                    for (var i = 0; i < questions.Count; i++)
+                    {
+                        if (questions[i] is not JObject question || (string?)question["question"] is not { } prompt)
+                        {
+                            continue;
+                        }
+
+                        var key = (string?)question["id"] ?? prompt;
+                        if ((answers[key] ?? answers[prompt]) is { } answer)
+                        {
+                            mapped[prompt] = answer;
+                        }
+                    }
+
+                    input["questions"] = questions;
+                    input["answers"] = mapped;
+                }
             }
             catch (JsonException)
             {
