@@ -36,7 +36,7 @@ namespace Parley.Core.Claude
             }
 
             var policy = request.ToolPolicy;
-            var useNative = policy is null || (policy.UseLegacyPermissionModes && request.Mode != PermissionMode.FullAuto);
+            var useNative = UsesNativeTools(request);
             var mode = useNative ? ToNativeMode(request.Mode) : "default";
             if (request.Mode == PermissionMode.FullAuto && _processRunner is not IGovernedClaudeRunner)
             {
@@ -74,7 +74,7 @@ namespace Parley.Core.Claude
 
                         var transport = _transport!;
                         var user = ClaudeWire.UserMessage(request, _sessionId);
-                        var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge);
+                        var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge, useNative);
                         turn = new ClaudeTurn(transport, sink, toolPolicy);
                         cancellationToken.ThrowIfCancellationRequested();
                         dispatched = true;
@@ -168,6 +168,11 @@ namespace Parley.Core.Claude
         private bool IsSameSession(SessionContext session) =>
             _context is { } previous && session.Id == previous.Id && session.WorkingDirectory == previous.WorkingDirectory;
 
+        private bool UsesNativeTools(TurnRequest request) =>
+            request.ToolPolicy is null ||
+            (request.ToolPolicy.UseLegacyPermissionModes && request.Mode != PermissionMode.FullAuto) ||
+            (_options.UseNativeToolPolicy && request.Mode is PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan);
+
         private bool CanReuse(TurnRequest request) =>
             request.Session.ForkBackendSessionId is null && _transport is not null && request.Mode == _mode &&
             ReferenceEquals(request.ToolPolicy, _policy) && IsSameSession(request.Session) &&
@@ -226,7 +231,7 @@ namespace Parley.Core.Claude
 
             AddOption(arguments, "--model", _options.Model);
             AddOption(arguments, "--effort", _options.Effort);
-            var toolNames = policy is null || policy.UseLegacyPermissionModes ? _options.ToolNames : string.Empty;
+            var toolNames = UsesNativeTools(turn) ? _options.ToolNames : string.Empty;
             AddOption(arguments, "--tools", toolNames);
             if (turn.Mode == PermissionMode.BypassPermissions)
             {
