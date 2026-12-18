@@ -8,7 +8,9 @@ namespace Parley.Core.Claude
 {
     internal sealed class ClaudeTurn
     {
+        private static readonly TimeSpan ControlOnlyIdle = TimeSpan.FromMilliseconds(500);
         private readonly ClaudeTransport _transport;
+        private readonly ClaudeRoute _route;
         private readonly IAgentSink _sink;
         private readonly PermissionMode _mode;
         private readonly bool _nativeTools;
@@ -16,6 +18,7 @@ namespace Parley.Core.Claude
         private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
+        private readonly ClaudeTurnBoundary _boundary;
 
         internal bool CanReplay { get; private set; } = true;
 
@@ -23,15 +26,17 @@ namespace Parley.Core.Claude
         private bool _rateLimited;
         private bool _authenticationFailed;
 
-        internal ClaudeTurn(ClaudeTransport transport, IAgentSink sink, ToolPolicy policy)
+        internal ClaudeTurn((ClaudeTransport Transport, ClaudeRoute Route) stream, IAgentSink sink, ToolPolicy policy, string? promptId)
         {
-            _transport = transport;
+            _transport = stream.Transport;
+            _route = stream.Route;
             _sink = sink;
             _mode = policy.Mode;
             _nativeTools = policy.NativeTools;
             _hasPolicy = policy.Bridge.Policy is not null;
             _bridge = new SdkMcpBridge(policy.Bridge, sink, policy.Mode);
             _mapper = new ClaudeStreamMapper(sink);
+            _boundary = new ClaudeTurnBoundary(promptId);
         }
 
         internal async Task<JObject> ReadAsync(CancellationToken token)
@@ -40,21 +45,25 @@ namespace Parley.Core.Claude
             {
                 while (true)
                 {
-                    var message = await _transport.ReadAsync(token).ConfigureAwait(false);
-                    switch ((string?)message["type"])
+                    // A continuation opened only to answer a subagent's request ends once nothing is waiting on it.
+                    // The subagent keeps running in the background; its later output is progress, not part of the turn.
+                    var controlOnly = _route.Continuation && !_boundary.HasOutput;
+                    if (controlOnly && AllControlsAnswered())
                     {
-                        case "control_request" when (string?)message["request_id"] is { } id:
-                            CanReplay = false;
-                            StartControl(id, message, token);
-                            break;
-                        case "control_cancel_request" when (string?)message["request_id"] is { } cancelled:
-                            if (_pending.TryGetValue(cancelled, out var pending))
-                            {
-                                pending.Cancellation.Cancel();
-                            }
+                        return ClaudeTurnBoundary.Synthetic;
+                    }
 
-                            break;
-                        case "result":
+                    var wait = controlOnly ? ControlOnlyIdle : Timeout.InfiniteTimeSpan;
+                    var message = await _route.ReadAsync(wait, token).ConfigureAwait(false);
+                    if (message is null)
+                    {
+                        continue;
+                    }
+
+                    if (_boundary.Ends(message))
+                    {
+                        if ((string?)message["type"] == "result")
+                        {
                             _mapped = MapAfterAsync(_mapped, message, token);
                             if (_rateLimited && (bool?)message["is_error"] == true)
                             {
@@ -67,7 +76,24 @@ namespace Parley.Core.Claude
                             }
 
                             return message;
-                        case "control_response":
+                        }
+
+                        return _boundary.LastResult ?? ClaudeTurnBoundary.Synthetic;
+                    }
+
+                    switch ((string?)message["type"])
+                    {
+                        case "control_request" when (string?)message["request_id"] is { } id:
+                            CanReplay = false;
+                            StartControl(id, message, token);
+                            break;
+                        case "control_cancel_request" when (string?)message["request_id"] is { } cancelled:
+                            if (_pending.TryGetValue(cancelled, out var pending))
+                            {
+                                pending.Withdrawn = true;
+                                pending.Cancellation.Cancel();
+                            }
+
                             break;
                         case "keep_alive":
                             if (_sink is ITurnControlSignals signals)
@@ -79,6 +105,13 @@ namespace Parley.Core.Claude
                         case "rate_limit_event":
                             _rateLimited = (string?)message["rate_limit_info"]?["status"] == "rejected";
                             _mapped = MapAfterAsync(_mapped, message, token);
+                            break;
+                        case "user" when message["isReplay"]?.Type == JTokenType.Boolean:
+                            break;
+                        case "result":
+                            // A result for a turn the CLI ran before taking this prompt, such as a task notification.
+                            CanReplay = false;
+                            _mapped = MapAfterAsync(_mapped, ClaudeTurnBoundary.WithoutText(message), token);
                             break;
                         case "assistant" or "user" or "stream_event":
                             CanReplay = false;
@@ -97,6 +130,61 @@ namespace Parley.Core.Claude
             }
         }
 
+        /// <summary>After an interrupt, reads until the CLI closes the turn. Returns false if it does not in time.</summary>
+        internal async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken token)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(timeout);
+            try
+            {
+                while (true)
+                {
+                    var message = await _route.ReadAsync(deadline.Token).ConfigureAwait(false);
+                    if (message is null)
+                    {
+                        continue;
+                    }
+
+                    if (_boundary.Ends(message))
+                    {
+                        return true;
+                    }
+
+                    if ((string?)message["type"] == "control_request" && (string?)message["request_id"] is { } id)
+                    {
+                        var denial = new JObject { ["behavior"] = "deny", ["message"] = "The turn was stopped." };
+                        await _transport.WriteAsync(ClaudeWire.Reply(id, denial), deadline.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (Exception error) when (error is AgentBackendException or System.IO.IOException or ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        private bool AllControlsAnswered()
+        {
+            if (_pending.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (var pending in _pending.Values)
+            {
+                if (!pending.Response.IsCompleted)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private void StartControl(string id, JObject message, CancellationToken token)
         {
             if (_pending.ContainsKey(id))
@@ -107,13 +195,14 @@ namespace Parley.Core.Claude
             var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
             var request = message["request"] as JObject ?? new JObject();
             var respond = new ControlRequest(id, request, _mapped);
-            var response = RespondAsync(respond, cancellation.Token);
-            var pending = new PendingControl(cancellation, response);
+            var pending = new PendingControl(cancellation);
+            pending.Response = RespondAsync(respond, pending);
             _pending.Add(id, pending);
         }
 
-        private async Task RespondAsync(ControlRequest control, CancellationToken token)
+        private async Task RespondAsync(ControlRequest control, PendingControl pending)
         {
+            var token = pending.Cancellation.Token;
             try
             {
                 JObject response;
@@ -162,11 +251,31 @@ namespace Parley.Core.Claude
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
+                // The process outlives the turn, so a request the CLI still waits on must get an answer.
+                if (!pending.Withdrawn)
+                {
+                    await AnswerAbandonedAsync(control).ConfigureAwait(false);
+                }
             }
             catch (Exception error) when (!token.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 var failure = ClaudeWire.Error(control.Id);
                 await _transport.WriteAsync(failure, token).ConfigureAwait(false);
+            }
+        }
+
+        private async Task AnswerAbandonedAsync(ControlRequest control)
+        {
+            var reply = (string?)control.Body["subtype"] == "can_use_tool"
+                ? ClaudeWire.Reply(control.Id, new JObject { ["behavior"] = "deny", ["message"] = "The turn was stopped." })
+                : ClaudeWire.Error(control.Id);
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _transport.WriteAsync(reply, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is OperationCanceledException or System.IO.IOException or ObjectDisposedException)
+            {
             }
         }
 
@@ -205,6 +314,18 @@ namespace Parley.Core.Claude
 
         private sealed record ControlRequest(string Id, JObject Body, Task After);
 
-        private sealed record PendingControl(CancellationTokenSource Cancellation, Task Response);
+        private sealed class PendingControl
+        {
+            internal PendingControl(CancellationTokenSource cancellation)
+            {
+                Cancellation = cancellation;
+            }
+
+            internal CancellationTokenSource Cancellation { get; }
+
+            internal Task Response { get; set; } = Task.CompletedTask;
+
+            internal bool Withdrawn { get; set; }
+        }
     }
 }

@@ -30,8 +30,8 @@ namespace Parley.Core
 
             var record = new SessionRecord("turn_started", started.TurnId)
             {
-                Prompt = request.Prompt,
-                ImageCount = request.Images.Count > 0 ? request.Images.Count : null,
+                Prompt = request.Continuation ? string.Empty : request.Prompt,
+                ImageCount = !request.Continuation && request.Images.Count > 0 ? request.Images.Count : null,
                 Mode = request.Mode.ToString()
             };
             return PublishAsync(started, record);

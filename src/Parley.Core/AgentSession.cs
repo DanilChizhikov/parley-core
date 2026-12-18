@@ -25,7 +25,18 @@ namespace Parley.Core
             _backend = backend ?? throw new ArgumentNullException(nameof(backend));
             _host = host ?? throw new ArgumentNullException(nameof(host));
             _binding = binding;
+            if (backend is IBackgroundActivitySource source && host is IBackgroundActivityHost activity)
+            {
+                source.AttachActivityHost(activity);
+            }
         }
+
+        /// <summary>True when the backend has output for a turn it started on its own and no turn is running.</summary>
+        public bool HasPendingTurn => _backend is IBackgroundActivitySource { HasPendingTurn: true };
+
+        /// <summary>The backend's live background tasks.</summary>
+        public System.Collections.Generic.IReadOnlyList<BackgroundTask> BackgroundTasks =>
+            (_backend as IBackgroundActivitySource)?.BackgroundTasks ?? Array.Empty<BackgroundTask>();
 
         public async Task<TurnFinished> RunTurnAsync(TurnRequest request, CancellationToken cancellationToken)
         {
@@ -72,7 +83,7 @@ namespace Parley.Core
                 var publication = new TurnPublication(_host, journal);
                 var signals = (Lifetime: lifetime.Token, Force: control.Force, request.Execution.ToolDeadline);
                 var sink = new TurnSink(turnId, publication, signals);
-                var started = new TurnStarted(turnId, request.Session);
+                var started = new TurnStarted(turnId, request.Session) { IsContinuation = request.Continuation };
                 if (journal is null)
                 {
                     await _host.PublishAsync(started).ConfigureAwait(false);
@@ -87,12 +98,19 @@ namespace Parley.Core
                     await access.EnsureWritableAsync().ConfigureAwait(false);
                 }
 
+                if (request.Continuation)
+                {
+                    var notice = new BackendNotice(TurnStarted.ContinuationNotice, "Claude continued after background work.");
+                    await sink.PublishAsync(notice, lifetime.Token).ConfigureAwait(false);
+                }
+
                 var metadata = access?.Metadata ?? _binding?.Metadata;
                 var heartbeat = new TurnHeartbeat(sink, request.Execution);
                 TurnFinished result;
                 await using (heartbeat.ConfigureAwait(false))
                 {
-                    var error = MissingPolicyCode(metadata, request.ToolPolicy);
+                    var error = request.Continuation && _backend is not IBackgroundActivitySource
+                    ? "continuation_unsupported" : MissingPolicyCode(metadata, request.ToolPolicy);
                     result = error is null
                         ? await RunBackendAsync(request, sink, (lifetime.Token, deadline.Token)).ConfigureAwait(false)
                         : new TurnFinished(turnId, TurnStatus.Failed, error);
@@ -188,6 +206,7 @@ namespace Parley.Core
         {
             try
             {
+                (_backend as IBackgroundActivitySource)?.AttachActivityHost(null);
                 _shutdown.Cancel();
             }
             finally

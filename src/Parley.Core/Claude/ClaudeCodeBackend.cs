@@ -8,15 +8,22 @@ using Newtonsoft.Json.Linq;
 
 namespace Parley.Core.Claude
 {
-    public sealed class ClaudeCodeBackend : IAgentBackend
+    /// <summary>
+    /// Runs Claude Code through <c>claude -p</c> in stream-json mode. One process serves the session across turns, so
+    /// background tasks keep running between turns. Output the CLI produces on its own (after a background task
+    /// finishes) is reported through <see cref="IBackgroundActivityHost"/> and received with a continuation turn.
+    /// </summary>
+    public sealed class ClaudeCodeBackend : IAgentBackend, IBackgroundActivitySource
     {
         private readonly IProcessRunner _processRunner;
         private readonly ClaudeOptions _options;
         private readonly ISecretStore? _secrets;
-        private ClaudeTransport? _transport;
+        private readonly object _hostGate = new object();
+        private ClaudeConversation? _conversation;
+        private IBackgroundActivityHost? _activityHost;
         private SessionContext? _context;
         private PermissionMode _mode;
-        private SessionToolPolicy? _policy;
+        private Launch _launch;
         private string? _sessionId;
 
         public ClaudeCodeBackend(IProcessRunner processRunner, ClaudeOptions options, ISecretStore? secrets = null)
@@ -24,6 +31,25 @@ namespace Parley.Core.Claude
             _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _secrets = secrets;
+        }
+
+        public bool HasPendingTurn => _conversation?.HasPendingTurn == true;
+
+        public IReadOnlyList<BackgroundTask> BackgroundTasks => _conversation?.BackgroundTasks ?? Array.Empty<BackgroundTask>();
+
+        /// <summary>True while a Claude process is running for this backend.</summary>
+        public bool IsRunning => _conversation?.IsAlive == true;
+
+        public void AttachActivityHost(IBackgroundActivityHost? host)
+        {
+            lock (_hostGate)
+            {
+                _activityHost = host;
+                if (_conversation is { } conversation)
+                {
+                    conversation.Host = host;
+                }
+            }
         }
 
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
@@ -49,80 +75,119 @@ namespace Parley.Core.Claude
             }
 
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
-            var dispatched = false;
-            try
+            var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge, useNative);
+            if (request.Continuation)
             {
-                for (var attempt = 0; ; attempt++)
-                {
-                    ClaudeTurn? turn = null;
-                    dispatched = false;
-                    try
-                    {
-                        if (!CanReuse(request))
-                        {
-                            var sameSession = IsSameSession(request.Session);
-                            var resume = attempt == 0 ? request.Session.BackendSessionId ?? (sameSession ? _sessionId : null) : null;
-                            await StopAsync().ConfigureAwait(false);
-                            _sessionId = resume;
-                            var launch = (mode, _sessionId);
-                            _transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
-                            _context = request.Session;
-                            _mode = request.Mode;
-                            _policy = policy;
-                            await InitializeAsync(_transport, bridge, cancellationToken).ConfigureAwait(false);
-                        }
-
-                        var transport = _transport!;
-                        var user = ClaudeWire.UserMessage(request, _sessionId);
-                        var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge, useNative);
-                        turn = new ClaudeTurn(transport, sink, toolPolicy);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        dispatched = true;
-                        await transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
-                        var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
-                        _sessionId = (string?)result["session_id"] ?? _sessionId;
-                        ThrowIfFailed(result);
-                        if (_options.ReportContextUsage)
-                        {
-                            var details = new JObject { ["subtype"] = "get_context_usage", ["detail"] = "summary" };
-                            var utilization = await ReadTelemetryAsync(transport, details, cancellationToken).ConfigureAwait(false);
-                            if (utilization?["totalTokens"] is JValue { Value: long used } &&
-                                utilization["maxTokens"] is JValue { Value: long window } && used >= 0 && window > 0)
-                            {
-                                var context = new ContextUsageReported(used, window);
-                                await sink.PublishAsync(context, cancellationToken).ConfigureAwait(false);
-                            }
-                        }
-
-                        return;
-                    }
-                    catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
-                        !cancellationToken.IsCancellationRequested && (turn?.CanReplay ?? true))
-                    {
-                        await StopAsync().ConfigureAwait(false);
-                        _sessionId = null;
-                        var notice = new BackendNotice(ClaudeMissingSession.Code,
-                            "Claude no longer has this conversation. Starting a new one; prior messages remain in Parley history.");
-                        await sink.PublishAsync(notice, cancellationToken).ConfigureAwait(false);
-                    }
-                }
+                await ContinueAsync(request, sink, toolPolicy, cancellationToken).ConfigureAwait(false);
+                return;
             }
-            catch (Exception error) when (cancellationToken.IsCancellationRequested && error is not SessionPersistenceException)
+
+            var launch = new Launch(useNative, SdkMcpBridge.Fingerprint(bridge), request.Mode == PermissionMode.BypassPermissions,
+                request.Mode == PermissionMode.FullAuto);
+            for (var attempt = 0; ; attempt++)
             {
+                ClaudeTurn? turn = null;
+                ClaudeRoute? route = null;
+                var dispatched = false;
+                var ready = false;
                 try
                 {
-                    if (dispatched && _transport is { } transport)
+                    if (!await PrepareAsync(request, (launch, mode, attempt), bridge, cancellationToken).ConfigureAwait(false))
                     {
-                        var forceStop = (sink as ITurnControlSignals)?.ForceStop ?? CancellationToken.None;
-                        await transport.InterruptAsync(forceStop).ConfigureAwait(false);
+                        var sameSession = IsSameSession(request.Session);
+                        var resume = attempt == 0 ? request.Session.BackendSessionId ?? (sameSession ? _sessionId : null) : null;
+                        await StopAsync().ConfigureAwait(false);
+                        _sessionId = resume;
+                        var conversation = await StartAsync(request, (mode, _sessionId), launch, cancellationToken).ConfigureAwait(false);
+                        _context = request.Session;
+                        _mode = request.Mode;
+                        _launch = launch;
+                        conversation.IdleBinding = bridge;
+                        await InitializeAsync(conversation, cancellationToken).ConfigureAwait(false);
                     }
+
+                    ready = true;
+                    var current = _conversation!;
+                    current.IdleBinding = bridge;
+                    var promptId = Guid.NewGuid().ToString("D");
+                    var user = ClaudeWire.UserMessage(request, _sessionId, promptId);
+                    route = current.OpenRoute(false);
+                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    dispatched = true;
+                    await current.Transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
+                    var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    current.CloseRoute(route);
+                    await CompleteAsync(current, result, sink, cancellationToken).ConfigureAwait(false);
+                    return;
                 }
-                finally
+                catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
+                    !cancellationToken.IsCancellationRequested && (turn?.CanReplay ?? true))
                 {
                     await StopAsync().ConfigureAwait(false);
+                    _sessionId = null;
+                    var notice = new BackendNotice(ClaudeMissingSession.Code,
+                        "Claude no longer has this conversation. Starting a new one; prior messages remain in Parley history.");
+                    await sink.PublishAsync(notice, cancellationToken).ConfigureAwait(false);
                 }
+                catch (Exception error) when (cancellationToken.IsCancellationRequested && error is not SessionPersistenceException)
+                {
+                    if (!ready)
+                    {
+                        await StopAsync().ConfigureAwait(false);
+                    }
+                    else if (!dispatched)
+                    {
+                        if (route is not null)
+                        {
+                            _conversation?.CloseRoute(route);
+                        }
+                    }
+                    else
+                    {
+                        await StopTurnAsync((turn, route), sink).ConfigureAwait(false);
+                    }
 
-                throw new OperationCanceledException(cancellationToken);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                catch (AgentBackendException error) when (route is not null && KeepsProcess(error))
+                {
+                    _conversation?.CloseRoute(route);
+                    throw;
+                }
+                catch
+                {
+                    await StopAsync().ConfigureAwait(false);
+                    throw;
+                }
+            }
+        }
+
+        private async Task ContinueAsync(TurnRequest request, IAgentSink sink, ClaudeTurn.ToolPolicy toolPolicy, CancellationToken token)
+        {
+            if (_conversation is not { IsAlive: true } conversation || !conversation.HasPendingTurn || !IsSameSession(request.Session))
+            {
+                return;
+            }
+
+            conversation.IdleBinding = toolPolicy.Bridge;
+            var route = conversation.OpenRoute(true);
+            var turn = new ClaudeTurn((conversation.Transport, route), sink, toolPolicy, null);
+            try
+            {
+                var result = await turn.ReadAsync(token).ConfigureAwait(false);
+                conversation.CloseRoute(route);
+                await CompleteAsync(conversation, result, sink, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
+            {
+                await StopTurnAsync((turn, route), sink).ConfigureAwait(false);
+                throw new OperationCanceledException(token);
+            }
+            catch (AgentBackendException error) when (KeepsProcess(error))
+            {
+                conversation.CloseRoute(route);
+                throw;
             }
             catch
             {
@@ -131,14 +196,95 @@ namespace Parley.Core.Claude
             }
         }
 
+        private async Task CompleteAsync(ClaudeConversation conversation, JObject result, IAgentSink sink, CancellationToken token)
+        {
+            _sessionId = (string?)result["session_id"] ?? _sessionId;
+            ThrowIfFailed(result);
+            if (_options.ReportContextUsage)
+            {
+                var details = new JObject { ["subtype"] = "get_context_usage", ["detail"] = "summary" };
+                var utilization = await ReadTelemetryAsync(conversation, details, token).ConfigureAwait(false);
+                if (utilization?["totalTokens"] is JValue { Value: long used } &&
+                    utilization["maxTokens"] is JValue { Value: long window } && used >= 0 && window > 0)
+                {
+                    var context = new ContextUsageReported(used, window);
+                    await sink.PublishAsync(context, token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Stops the CLI's current turn without ending the process: background tasks survive. The process is only
+        /// stopped when the user forces it or the CLI does not close the turn in time.
+        /// </summary>
+        private async Task StopTurnAsync((ClaudeTurn? Turn, ClaudeRoute? Route) stop, IAgentSink sink)
+        {
+            var conversation = _conversation;
+            var forceStop = (sink as ITurnControlSignals)?.ForceStop ?? CancellationToken.None;
+            try
+            {
+                if (conversation is { IsAlive: true } && stop.Turn is { } turn && stop.Route is { } route &&
+                    !forceStop.IsCancellationRequested)
+                {
+                    await conversation.Transport.InterruptAsync(forceStop).ConfigureAwait(false);
+                    if (await turn.DrainAsync(_options.InterruptGrace, forceStop).ConfigureAwait(false))
+                    {
+                        conversation.CloseRoute(route);
+                        return;
+                    }
+                }
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or OperationCanceledException)
+            {
+            }
+
+            await StopAsync().ConfigureAwait(false);
+        }
+
+        /// <summary>Returns true when the running process can take this turn, switching its permission mode if needed.</summary>
+        private async Task<bool> PrepareAsync(
+            TurnRequest request, (Launch Launch, string Mode, int Attempt) plan, SdkMcpBridge.Binding bridge, CancellationToken token)
+        {
+            if (!CanReuse(request, plan.Launch))
+            {
+                return false;
+            }
+
+            if (request.Mode == _mode || !plan.Launch.NativeTools)
+            {
+                _mode = request.Mode;
+                return true;
+            }
+
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                var body = new JObject { ["subtype"] = "set_permission_mode", ["mode"] = plan.Mode };
+                var reply = await _conversation!.RequestAsync(body, deadline.Token).ConfigureAwait(false);
+                if ((string?)reply["subtype"] == "success")
+                {
+                    _mode = request.Mode;
+                    return true;
+                }
+            }
+            catch (Exception error) when (!token.IsCancellationRequested && error is not SessionPersistenceException)
+            {
+            }
+
+            return false;
+        }
+
+        private static bool KeepsProcess(AgentBackendException error) =>
+            error.Code is "claude_rate_limited" or "claude_turn_failed";
+
         public async Task<BackendModelCatalog> ReadModelsAsync(string workingDirectory, CancellationToken cancellationToken)
         {
             var session = new SessionContext(Guid.NewGuid(), workingDirectory);
             var request = new TurnRequest(string.Empty, session);
-            var launch = ("default", (string?)null);
-            await using var transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
-            var response = await InitializeAsync(transport, bridge, cancellationToken).ConfigureAwait(false);
+            await using var conversation = await StartDetachedAsync(request, bridge, cancellationToken).ConfigureAwait(false);
+            var response = await InitializeAsync(conversation, cancellationToken).ConfigureAwait(false);
             var models = (response?["models"] as JArray)?.OfType<JObject>()
                 .Where(model => !string.IsNullOrWhiteSpace((string?)model["value"]))
                 .Select(model =>
@@ -154,12 +300,11 @@ namespace Parley.Core.Claude
         {
             var session = new SessionContext(Guid.NewGuid(), workingDirectory);
             var request = new TurnRequest(string.Empty, session);
-            var launch = ("default", (string?)null);
-            await using var transport = await StartAsync(request, launch, cancellationToken).ConfigureAwait(false);
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
-            await InitializeAsync(transport, bridge, cancellationToken).ConfigureAwait(false);
+            await using var conversation = await StartDetachedAsync(request, bridge, cancellationToken).ConfigureAwait(false);
+            await InitializeAsync(conversation, cancellationToken).ConfigureAwait(false);
             var details = new JObject { ["subtype"] = "get_usage", ["skip_behaviors"] = true };
-            var response = await ReadTelemetryAsync(transport, details, cancellationToken).ConfigureAwait(false);
+            var response = await ReadTelemetryAsync(conversation, details, cancellationToken).ConfigureAwait(false);
             return ClaudeRateLimits.ReadUsage(response);
         }
 
@@ -173,20 +318,52 @@ namespace Parley.Core.Claude
             (request.ToolPolicy.UseLegacyPermissionModes && request.Mode != PermissionMode.FullAuto) ||
             (_options.UseNativeToolPolicy && request.Mode is PermissionMode.Manual or PermissionMode.AcceptEdits or PermissionMode.Plan);
 
-        private bool CanReuse(TurnRequest request) =>
-            request.Session.ForkBackendSessionId is null && _transport is not null && request.Mode == _mode &&
-            ReferenceEquals(request.ToolPolicy, _policy) && IsSameSession(request.Session) &&
+        private bool CanReuse(TurnRequest request, Launch launch) =>
+            request.Session.ForkBackendSessionId is null && _conversation is { IsAlive: true } && IsSameSession(request.Session) &&
             (request.Session.BackendSessionId is null || request.Session.BackendSessionId == _sessionId ||
-                request.Session.BackendSessionId == _context?.BackendSessionId);
+                request.Session.BackendSessionId == _context?.BackendSessionId) &&
+            launch.NativeTools == _launch.NativeTools && launch.Tools == _launch.Tools && launch.Governed == _launch.Governed &&
+            (!launch.AllowsBypass || _launch.AllowsBypass);
 
-        private async Task<ClaudeTransport> StartAsync(
+        private async Task<ClaudeConversation> StartAsync(
+            TurnRequest turn, (string Mode, string? SessionId) launch, Launch flags, CancellationToken token)
+        {
+            var transport = await StartTransportAsync(turn, launch, token).ConfigureAwait(false);
+            var conversation = new ClaudeConversation(transport);
+            lock (_hostGate)
+            {
+                _conversation = conversation;
+                conversation.Host = _activityHost;
+            }
+
+            conversation.Start();
+            return conversation;
+        }
+
+        private async Task<ClaudeConversation> StartDetachedAsync(TurnRequest turn, SdkMcpBridge.Binding bridge, CancellationToken token)
+        {
+            var transport = await StartTransportAsync(turn, ("default", null), token).ConfigureAwait(false);
+            var conversation = new ClaudeConversation(transport) { IdleBinding = bridge };
+            conversation.Start();
+            return conversation;
+        }
+
+        private async Task<ClaudeTransport> StartTransportAsync(
             TurnRequest turn, (string Mode, string? SessionId) launch, CancellationToken token)
         {
             var profile = _options.Authentication ?? new ClaudeAuthProfile();
             var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
             var arguments = BuildArguments(launch, auth.Settings, turn);
             var request = new ProcessRequest(_options.Executable, arguments, turn.Session.WorkingDirectory);
-            request = request.WithEnvironment(auth.Variables);
+            var environment = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var pair in auth.Variables)
+            {
+                environment[pair.Key] = pair.Value;
+            }
+
+            // Marks where each CLI turn starts and ends, including turns it starts on its own.
+            environment["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "1";
+            request = request.WithEnvironment(environment);
             var running = turn.Mode == PermissionMode.FullAuto
                 ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
                 : await _processRunner.StartAsync(request, token).ConfigureAwait(false);
@@ -202,10 +379,14 @@ namespace Parley.Core.Claude
             var arguments = new List<string>
             {
                 "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
-                "--permission-mode", launch.Mode, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", json,
-                "--disable-slash-commands"
+                "--verbose", "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
+                "--permission-mode", launch.Mode, "--setting-sources", "", "--strict-mcp-config", "--mcp-config", json
             };
+            if (_options.DisableSlashCommands)
+            {
+                arguments.Add("--disable-slash-commands");
+            }
+
 
             settings["disableAllHooks"] = true;
             if (policy is null && _options.RequestApprovalForTools is { Count: > 0 } tools)
@@ -249,15 +430,14 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task<JObject?> InitializeAsync(ClaudeTransport transport, SdkMcpBridge.Binding bridge, CancellationToken token)
+        private static async Task<JObject?> InitializeAsync(ClaudeConversation conversation, CancellationToken token)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
             var body = new JObject { ["subtype"] = "initialize", ["hooks"] = null };
             try
             {
-                var command = (body, bridge);
-                var reply = await ReadControlAsync(transport, command, deadline.Token).ConfigureAwait(false);
+                var reply = await conversation.RequestAsync(body, deadline.Token).ConfigureAwait(false);
                 return (string?)reply["subtype"] == "success" ? reply["response"] as JObject
                     : throw new AgentBackendException("claude_initialize_failed", "Claude rejected initialization.");
             }
@@ -267,53 +447,34 @@ namespace Parley.Core.Claude
             }
         }
 
-        private static async Task<JObject?> ReadTelemetryAsync(ClaudeTransport transport, JObject body, CancellationToken token)
+        private static async Task<JObject?> ReadTelemetryAsync(ClaudeConversation conversation, JObject body, CancellationToken token)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(3));
             try
             {
-                var command = (body, (SdkMcpBridge.Binding?)null);
-                var reply = await ReadControlAsync(transport, command, deadline.Token).ConfigureAwait(false);
+                var reply = await conversation.RequestAsync(body, deadline.Token).ConfigureAwait(false);
                 return (string?)reply["subtype"] == "success" ? reply["response"] as JObject : null;
             }
-            catch (Exception error) when (!token.IsCancellationRequested && error is AgentBackendException or IOException or OperationCanceledException)
+            catch (Exception error) when (!token.IsCancellationRequested &&
+                error is AgentBackendException or IOException or OperationCanceledException or ObjectDisposedException)
             {
                 return null;
             }
         }
 
-        private static async Task<JObject> ReadControlAsync(
-            ClaudeTransport transport, (JObject Body, SdkMcpBridge.Binding? Bridge) control, CancellationToken token)
-        {
-            var id = Guid.NewGuid().ToString("N");
-            var request = ClaudeWire.Request(id, control.Body);
-            await transport.WriteAsync(request, token).ConfigureAwait(false);
-            while (true)
-            {
-                var message = await transport.ReadAsync(token).ConfigureAwait(false);
-                switch ((string?)message["type"])
-                {
-                    case "control_response" when message["response"] is JObject reply && (string?)reply["request_id"] == id:
-                        return reply;
-                    case "control_request" when (string?)message["request_id"] is { } controlId:
-                        var bridgeReply = control.Bridge is { } bridge
-                            ? await SdkMcpBridge.InitializeAsync(message, bridge, token).ConfigureAwait(false)
-                            : null;
-                        var response = bridgeReply ?? ClaudeWire.Error(controlId);
-                        await transport.WriteAsync(response, token).ConfigureAwait(false);
-                        break;
-                }
-            }
-        }
-
         private async ValueTask StopAsync()
         {
-            var transport = _transport;
-            _transport = null;
-            if (transport is not null)
+            ClaudeConversation? conversation;
+            lock (_hostGate)
             {
-                await transport.DisposeAsync().ConfigureAwait(false);
+                conversation = _conversation;
+                _conversation = null;
+            }
+
+            if (conversation is not null)
+            {
+                await conversation.DisposeAsync().ConfigureAwait(false);
             }
         }
 
@@ -339,6 +500,25 @@ namespace Parley.Core.Claude
             {
                 throw new AgentBackendException("claude_turn_failed", "Claude reported an unsuccessful result.");
             }
+        }
+
+        private readonly struct Launch
+        {
+            internal Launch(bool nativeTools, string tools, bool allowsBypass, bool governed)
+            {
+                NativeTools = nativeTools;
+                Tools = tools;
+                AllowsBypass = allowsBypass;
+                Governed = governed;
+            }
+
+            internal bool NativeTools { get; }
+
+            internal string Tools { get; }
+
+            internal bool AllowsBypass { get; }
+
+            internal bool Governed { get; }
         }
     }
 }
