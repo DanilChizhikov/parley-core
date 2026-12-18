@@ -177,7 +177,7 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
-    public async Task CancelInterruptsWhileApprovalIsPendingAndClosesTransport()
+    public async Task CancelInterruptsWhileApprovalIsPendingAndKeepsTheProcessWhenClaudeEndsTheTurn()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
@@ -196,7 +196,8 @@ public sealed class ClaudeCodeTests
 
         result.Status.Should().Be(TurnStatus.Cancelled);
         runner.Process.Interrupted.Should().BeTrue();
-        runner.Process.Disposed.Should().BeTrue();
+        // The withdrawn approval is answered with a denial and the CLI ends its turn, so background work survives.
+        runner.Process.Disposed.Should().BeFalse();
         host.Events.OfType<ApprovalSettled>().Should().ContainSingle(item => item.Outcome == ApprovalOutcome.Cancelled);
     }
 

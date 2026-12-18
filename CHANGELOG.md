@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0] - 2026-12-18
+
+### Added
+
+- `ClaudeCodeBackend` keeps one process per session across turns and reads its output between turns. It implements `IBackgroundActivitySource`. Hosts that implement `IBackgroundActivityHost` learn about background tasks (`BackgroundTask`) and about turns Claude starts on its own after a task finishes, and receive those turns with `TurnRequest.Continuation`. A continuation is stored as `turn_started` with an empty prompt followed by a `notice` with code `TurnStarted.ContinuationNotice`.
+- `ClaudeOptions.DisableSlashCommands` (default `true`). Set it to `false` so `/name args` runs skills the CLI loads, for example from a `--plugin-dir` the host adds.
+- `ClaudeOptions.InterruptGrace` sets how long a stopped turn may take to close before the process is stopped.
+
+### Fixed
+
+- A Claude prompt turn no longer ends on the result of a turn the CLI ran for a background-task notification. The turn ends on the first result after the CLI took the prompt (`--replay-user-messages`).
+- Claude text is no longer repeated when the CLI sends a separate assistant message for each content block.
+- A background task resumed with a new tool call is reported on that call, not on the call of its previous run.
+- Changing the permission mode or passing a new but equivalent tool policy no longer restarts Claude. The mode is switched with `set_permission_mode`.
+- Cancelling a Claude turn interrupts it and keeps the process, unless the turn is force-stopped or does not close within the grace period. Pending tool approvals are answered with a denial so the CLI does not wait on them.
+
 ## [0.5.1]
 
 ### Added

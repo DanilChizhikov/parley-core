@@ -8,7 +8,7 @@ namespace Parley.Core.Claude
     {
         internal static string Serialize(JToken message) => message.ToString(Formatting.None);
 
-        internal static JObject UserMessage(TurnRequest request, string? sessionId)
+        internal static JObject UserMessage(TurnRequest request, string? sessionId, string? id = null)
         {
             var content = new JArray();
             for (var i = 0; i < request.Images.Count; i++)
@@ -35,7 +35,8 @@ namespace Parley.Core.Claude
                 ["type"] = "user",
                 ["message"] = new JObject { ["role"] = "user", ["content"] = content },
                 ["parent_tool_use_id"] = null,
-                ["session_id"] = sessionId ?? string.Empty
+                ["session_id"] = sessionId ?? string.Empty,
+                ["uuid"] = id ?? Guid.NewGuid().ToString("D")
             };
         }
 

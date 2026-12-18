@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
@@ -10,7 +11,7 @@ namespace Parley.Core.Claude
     {
         private readonly IAgentSink _sink;
         private readonly Dictionary<string, string> _messages = new Dictionary<string, string>();
-        private readonly Dictionary<BlockKey, int> _streamed = new Dictionary<BlockKey, int>();
+        private readonly Dictionary<BlockKey, StreamedBlock> _streamed = new Dictionary<BlockKey, StreamedBlock>();
         private readonly Dictionary<BlockKey, string> _toolIds = new Dictionary<BlockKey, string>();
         private readonly HashSet<string> _startedTools = new HashSet<string>();
         private bool _hasText;
@@ -116,11 +117,18 @@ namespace Parley.Core.Claude
                         if (type is "text" or "thinking")
                         {
                             var text = (string?)block[type];
-                            _streamed.TryGetValue(key, out var streamed);
-                            if (text is not null && text.Length > streamed)
+                            if (text is null)
+                            {
+                                continue;
+                            }
+
+                            var reasoning = type == "thinking";
+                            key = Streamed(key, reasoning, text);
+                            var streamed = _streamed.TryGetValue(key, out var seen) ? seen.Text.Length : 0;
+                            if (text.Length > streamed)
                             {
                                 var suffix = text.Substring(streamed);
-                                var content = new BlockText(suffix, type == "thinking");
+                                var content = new BlockText(suffix, reasoning);
                                 AddText(key, content, events);
                             }
                         }
@@ -137,6 +145,35 @@ namespace Parley.Core.Claude
                 var notice = new BackendNotice("claude_auth_required", "Claude authentication is required.");
                 events.Add(notice);
             }
+        }
+
+        /// <summary>
+        /// Finds the streamed block a complete assistant block repeats. The CLI may send one assistant message per
+        /// content block, so a block's position in that message need not match its stream index.
+        /// </summary>
+        private BlockKey Streamed(BlockKey position, bool reasoning, string text)
+        {
+            if (_streamed.TryGetValue(position, out var exact) && exact.IsReasoning == reasoning &&
+                text.StartsWith(exact.Text.ToString(), StringComparison.Ordinal))
+            {
+                return position;
+            }
+
+            foreach (var pair in _streamed)
+            {
+                if (pair.Key.Parent != position.Parent || pair.Key.MessageId != position.MessageId || pair.Value.IsReasoning != reasoning)
+                {
+                    continue;
+                }
+
+                var streamed = pair.Value.Text.ToString();
+                if (text.StartsWith(streamed, StringComparison.Ordinal) || streamed.StartsWith(text, StringComparison.Ordinal))
+                {
+                    return pair.Key;
+                }
+            }
+
+            return _streamed.ContainsKey(position) ? position with { Index = -1 - position.Index } : position;
         }
 
         private void AddBlock(BlockKey key, JObject block, List<BackendEvent> events)
@@ -189,8 +226,13 @@ namespace Parley.Core.Claude
                 return;
             }
 
-            _streamed.TryGetValue(key, out var streamed);
-            _streamed[key] = streamed + text!.Length;
+            if (!_streamed.TryGetValue(key, out var streamed))
+            {
+                streamed = new StreamedBlock(content.IsReasoning, new StringBuilder());
+                _streamed[key] = streamed;
+            }
+
+            streamed.Text.Append(text);
             _hasText |= !content.IsReasoning && key.Parent.Length == 0;
             BackendEvent delta = content.IsReasoning ? new ReasoningDelta(text) : new TextDelta(text);
             events.Add(delta);
@@ -244,5 +286,7 @@ namespace Parley.Core.Claude
         private sealed record BlockKey(string Parent, string MessageId, int Index);
 
         private sealed record BlockText(string? Text, bool IsReasoning);
+
+        private sealed record StreamedBlock(bool IsReasoning, StringBuilder Text);
     }
 }

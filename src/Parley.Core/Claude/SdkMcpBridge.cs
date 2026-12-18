@@ -30,6 +30,10 @@ namespace Parley.Core.Claude
             return new JObject { ["mcpServers"] = servers };
         }
 
+        /// <summary>Identifies the tool list the CLI received at startup; a different list needs a new process.</summary>
+        internal static string Fingerprint(Binding binding) =>
+            binding.IsConfigured ? ClaudeWire.Serialize(DescribeTools(binding)) : string.Empty;
+
         internal static async Task<JObject?> InitializeAsync(JObject envelope, Binding binding, CancellationToken token)
         {
             if (envelope["request"] is not JObject request || (string?)request["subtype"] != "mcp_message" ||
