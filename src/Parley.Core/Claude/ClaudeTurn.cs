@@ -103,7 +103,7 @@ namespace Parley.Core.Claude
                             CanReplay = false;
                             completed = message;
                             deadline = DateTime.UtcNow.AddSeconds(2);
-                            _mapped = MapAfterAsync(_mapped, message, token);
+                            _mapped = FinishMappingResponseAsync(_mapped, message, token);
                             _boundary = new ClaudeTurnBoundary(pendingId);
                             continue;
                         }
@@ -378,6 +378,12 @@ namespace Parley.Core.Claude
         {
             await previous.ConfigureAwait(false);
             await _sink.PublishAsync(notice, token).ConfigureAwait(false);
+        }
+
+        private async Task FinishMappingResponseAsync(Task previous, JObject message, CancellationToken token)
+        {
+            await MapAfterAsync(previous, message, token).ConfigureAwait(false);
+            _mapper.BeginResponse();
         }
 
         private async Task MapAfterAsync(Task previous, JObject message, CancellationToken token)

@@ -10,6 +10,8 @@ namespace Parley.Core.Claude
 {
     public sealed class ClaudeCodeBackend : IAgentBackend, IBackgroundActivitySource
     {
+        public const string PlanRestartNotice = "claude_plan_restart";
+
         private static readonly Version UltracodeToggleVersion = new Version(2, 1, 284);
         private readonly IProcessRunner _processRunner;
         private readonly ClaudeOptions _options;
@@ -124,13 +126,8 @@ namespace Parley.Core.Claude
                     var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
                     _mode = turn.Mode;
                     current.CloseRoute(route);
-                    if (turn.RestartForBypass)
-                    {
-                        _sessionId = (string?)result["session_id"] ?? _sessionId;
-                        await StopAsync().ConfigureAwait(false);
-                        return;
-                    }
-                    await CompleteAsync(current, result, sink, cancellationToken).ConfigureAwait(false);
+                    var completion = (current, result, turn.RestartForBypass);
+                    await CompleteAsync(completion, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
                 catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
@@ -162,7 +159,7 @@ namespace Parley.Core.Claude
 
                     throw new OperationCanceledException(cancellationToken);
                 }
-                catch (AgentBackendException error) when (route is not null && KeepsProcess(error))
+                catch (AgentBackendException error) when (route is not null && turn?.RestartForBypass != true && KeepsProcess(error))
                 {
                     _conversation?.CloseRoute(route);
                     throw;
@@ -190,20 +187,15 @@ namespace Parley.Core.Claude
                 var result = await turn.ReadAsync(token).ConfigureAwait(false);
                 _mode = turn.Mode;
                 conversation.CloseRoute(route);
-                if (turn.RestartForBypass)
-                {
-                    _sessionId = (string?)result["session_id"] ?? _sessionId;
-                    await StopAsync().ConfigureAwait(false);
-                    return;
-                }
-                await CompleteAsync(conversation, result, sink, token).ConfigureAwait(false);
+                var completion = (conversation, result, turn.RestartForBypass);
+                await CompleteAsync(completion, sink, token).ConfigureAwait(false);
             }
             catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 await StopTurnAsync((turn, route), sink).ConfigureAwait(false);
                 throw new OperationCanceledException(token);
             }
-            catch (AgentBackendException error) when (KeepsProcess(error))
+            catch (AgentBackendException error) when (!turn.RestartForBypass && KeepsProcess(error))
             {
                 conversation.CloseRoute(route);
                 throw;
@@ -215,14 +207,32 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task CompleteAsync(ClaudeConversation conversation, JObject result, IAgentSink sink, CancellationToken token)
+        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart) completion,
+            IAgentSink sink, CancellationToken token)
         {
+            var result = completion.Result;
             _sessionId = (string?)result["session_id"] ?? _sessionId;
+            if (completion.Restart)
+            {
+                await StopAsync().ConfigureAwait(false);
+                if (ReferenceEquals(result, ClaudeTurnBoundary.Synthetic))
+                {
+                    throw new AgentBackendException("claude_turn_failed", "Claude did not confirm the end of the planning turn.");
+                }
+            }
+
             ThrowIfFailed(result);
+            if (completion.Restart)
+            {
+                var notice = new BackendNotice(PlanRestartNotice, string.Empty);
+                await sink.PublishAsync(notice, token).ConfigureAwait(false);
+                return;
+            }
+
             if (_options.ReportContextUsage)
             {
                 var details = new JObject { ["subtype"] = "get_context_usage", ["detail"] = "summary" };
-                var utilization = await ReadTelemetryAsync(conversation, details, token).ConfigureAwait(false);
+                var utilization = await ReadTelemetryAsync(completion.Conversation, details, token).ConfigureAwait(false);
                 if (utilization?["totalTokens"] is JValue { Value: long used } &&
                     utilization["maxTokens"] is JValue { Value: long window } && used >= 0 && window > 0)
                 {
