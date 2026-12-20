@@ -620,6 +620,9 @@ public sealed class CodexBackendTests
         await ExpectMethodAsync(process, "turn/start", token);
         process.Send(lines[3]);
         process.Send("""
+            {"method":"item/started","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"plan-example","type":"plan"}}}
+            """);
+        process.Send("""
             {"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"choice","type":"agentMessage","delivery":"async","text":"Choose a color?","questions":[{"title":"Choose a color?","options":["Blue","Green"]}]}}}
             """);
         SendPlan(process, lines);
@@ -634,6 +637,10 @@ public sealed class CodexBackendTests
         Assert.IsTrue(call.IsDeferredQuestion);
         Assert.AreEqual(2, ToolQuestion.Parse(call.ArgumentsJson).Single().Choices.Count);
         Assert.IsFalse(host.Events.OfType<BackendEventReceived>().Any(e => e.Event is TextDelta));
+        var completed = host.Events.OfType<BackendEventReceived>().Select(message => message.Event).OfType<ToolCompleted>().Single();
+        Assert.AreEqual("plan-example", completed.CallId);
+        Assert.AreEqual(string.Empty, completed.Result);
+        Assert.IsFalse(completed.IsError);
     }
 
     [TestMethod]

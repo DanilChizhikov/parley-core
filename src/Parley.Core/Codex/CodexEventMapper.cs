@@ -57,6 +57,12 @@ namespace Parley.Core.Codex
 
             if (HasDeferredQuestions && (method == "turn/plan/updated" || (string?)parameters["item"]?["type"] == "plan"))
             {
+                if (method == "item/completed" && (string?)parameters["item"]?["id"] is { } planId && _items.Remove(planId))
+                {
+                    var completed = new ToolCompleted(planId, string.Empty);
+                    await _sink.PublishAsync(completed, token).ConfigureAwait(false);
+                }
+
                 return;
             }
 
