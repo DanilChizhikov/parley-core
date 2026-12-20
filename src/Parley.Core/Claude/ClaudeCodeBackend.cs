@@ -8,11 +8,6 @@ using Newtonsoft.Json.Linq;
 
 namespace Parley.Core.Claude
 {
-    /// <summary>
-    /// Runs Claude Code through <c>claude -p</c> in stream-json mode. One process serves the session across turns, so
-    /// background tasks keep running between turns. Output the CLI produces on its own (after a background task
-    /// finishes) is reported through <see cref="IBackgroundActivityHost"/> and received with a continuation turn.
-    /// </summary>
     public sealed class ClaudeCodeBackend : IAgentBackend, IBackgroundActivitySource
     {
         private readonly IProcessRunner _processRunner;
@@ -37,7 +32,6 @@ namespace Parley.Core.Claude
 
         public IReadOnlyList<BackgroundTask> BackgroundTasks => _conversation?.BackgroundTasks ?? Array.Empty<BackgroundTask>();
 
-        /// <summary>True while a Claude process is running for this backend.</summary>
         public bool IsRunning => _conversation?.IsAlive == true;
 
         public void AttachActivityHost(IBackgroundActivityHost? host)
@@ -112,12 +106,29 @@ namespace Parley.Core.Claude
                     var promptId = Guid.NewGuid().ToString("D");
                     var user = ClaudeWire.UserMessage(request, _sessionId, promptId);
                     route = current.OpenRoute(false);
-                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId);
+                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId) { Input = request.Input };
                     cancellationToken.ThrowIfCancellationRequested();
                     dispatched = true;
                     await current.Transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
+                    if (useNative && request.Input is { } input)
+                    {
+                        input.Open(request, (id, followUp) =>
+                        {
+                            var message = ClaudeWire.UserMessage(followUp, _sessionId, id);
+                            message["priority"] = "next";
+                            return current.Transport.WriteAsync(message, cancellationToken);
+                        });
+                    }
+
                     var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    _mode = turn.Mode;
                     current.CloseRoute(route);
+                    if (turn.RestartForBypass)
+                    {
+                        _sessionId = (string?)result["session_id"] ?? _sessionId;
+                        await StopAsync().ConfigureAwait(false);
+                        return;
+                    }
                     await CompleteAsync(current, result, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -176,7 +187,14 @@ namespace Parley.Core.Claude
             try
             {
                 var result = await turn.ReadAsync(token).ConfigureAwait(false);
+                _mode = turn.Mode;
                 conversation.CloseRoute(route);
+                if (turn.RestartForBypass)
+                {
+                    _sessionId = (string?)result["session_id"] ?? _sessionId;
+                    await StopAsync().ConfigureAwait(false);
+                    return;
+                }
                 await CompleteAsync(conversation, result, sink, token).ConfigureAwait(false);
             }
             catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
@@ -213,10 +231,6 @@ namespace Parley.Core.Claude
             }
         }
 
-        /// <summary>
-        /// Stops the CLI's current turn without ending the process: background tasks survive. The process is only
-        /// stopped when the user forces it or the CLI does not close the turn in time.
-        /// </summary>
         private async Task StopTurnAsync((ClaudeTurn? Turn, ClaudeRoute? Route) stop, IAgentSink sink)
         {
             var conversation = _conversation;
@@ -241,7 +255,6 @@ namespace Parley.Core.Claude
             await StopAsync().ConfigureAwait(false);
         }
 
-        /// <summary>Returns true when the running process can take this turn, switching its permission mode if needed.</summary>
         private async Task<bool> PrepareAsync(
             TurnRequest request, (Launch Launch, string Mode, int Attempt) plan, SdkMcpBridge.Binding bridge, CancellationToken token)
         {
@@ -378,7 +391,6 @@ namespace Parley.Core.Claude
                 environment[pair.Key] = pair.Value;
             }
 
-            // Marks where each CLI turn starts and ends, including turns it starts on its own.
             environment["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "1";
             request = request.WithEnvironment(environment);
             var running = turn.Mode == PermissionMode.FullAuto

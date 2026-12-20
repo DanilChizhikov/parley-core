@@ -569,6 +569,30 @@ public sealed class ClaudeCodeTests
         Assert.AreEqual(tool == "ExitPlanMode", approval?.IsPlanReview == true);
     }
 
+    [TestMethod]
+    public async Task PlanApprovalCarriesTheSelectedEditMode()
+    {
+        var call = new ToolCall("review", "ExitPlanMode", """{"plan":"Fix"}""");
+        var decision = new ApprovalDecision(true) { ApprovedMode = PermissionMode.AcceptEdits };
+        var (response, _) = await ReplayPlanRequestAsync(call, decision, false);
+        Assert.AreEqual("allow", (string?)response["behavior"]);
+        Assert.AreEqual("acceptEdits", (string?)response["updatedPermissions"]?[0]?["mode"]);
+    }
+
+    [TestMethod]
+    public async Task ReviewModeRequiresApprovalAndBypassEndsThePlanningProcess()
+    {
+        var call = new ToolCall("review", "ExitPlanMode", """{"plan":"Fix"}""");
+        var manual = new ApprovalDecision(true) { ApprovedMode = PermissionMode.Manual };
+        var (review, _) = await ReplayPlanRequestAsync(call, manual, false);
+        Assert.AreEqual("default", (string?)review["updatedPermissions"]?[0]?["mode"]);
+        var bypass = new ApprovalDecision(true) { ApprovedMode = PermissionMode.BypassPermissions };
+        var (restart, _) = await ReplayPlanRequestAsync(call, bypass, false);
+        Assert.AreEqual("deny", (string?)restart["behavior"]);
+        Assert.AreEqual(true, (bool?)restart["interrupt"]);
+        Assert.IsNull(restart["updatedPermissions"]);
+    }
+
     private static async Task<(JObject Response, ToolCall? Approval)> ReplayPlanRequestAsync(
         ToolCall call, ApprovalDecision decision, bool legacy)
     {
@@ -593,6 +617,57 @@ public sealed class ClaudeCodeTests
         Assert.IsNotNull(runner.Process.ControlResponse);
         var approval = host.Events.OfType<ApprovalRequested>().SingleOrDefault();
         return (runner.Process.ControlResponse, approval?.Call);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LiveInputIsAcknowledgedOnceEvenWhenTheFirstResultArrivesEarly(bool earlyResult)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var token = deadline.Token;
+        RecoveryProcess? process = null;
+        process = new RecoveryProcess(null, output =>
+        {
+            var prompts = process!.UserMessages;
+            if (prompts.Count == 2 && earlyResult)
+            {
+                output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
+                output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+            }
+            var id = (string)prompts[^1]["uuid"]!;
+            var echo = new JObject { ["type"] = "user", ["isReplay"] = true, ["uuid"] = id };
+            var json = echo.ToString(Newtonsoft.Json.Formatting.None);
+            output.Send(json);
+            if (prompts.Count == 2)
+            {
+                output.Send(json);
+                output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
+            }
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var input = new TurnInput();
+        var request = new TurnRequest("Start", context) { Input = input };
+        var running = session.RunTurnAsync(request, token);
+        while (!input.Accepted || !input.Available)
+        {
+            await Task.Delay(10, token);
+        }
+        var result = await input.SendAsync("Follow up", []).WaitAsync(token);
+        var finished = await running.WaitAsync(token);
+        Assert.AreEqual(InputDelivery.Delivered, result);
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        Assert.AreEqual("next", (string?)process.UserMessages[1]["priority"]);
+        Assert.AreNotEqual((string?)process.UserMessages[0]["uuid"], (string?)process.UserMessages[1]["uuid"]);
+        Assert.AreEqual(1, host.Events.Count(item => item is BackendEventReceived { Event: BackendNotice { Code: TurnInput.Notice } }));
+        Assert.IsFalse(input.Available);
     }
 
     private sealed class GovernedRunner(ReplayRunner process) : IGovernedClaudeRunner

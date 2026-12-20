@@ -121,7 +121,7 @@ namespace Parley.Core.Codex
                 }
 
                 var execution = (policy, governance is not null);
-                var turn = new CodexTurn(rpc, sink, execution);
+                var turn = new CodexTurn(rpc, sink, execution) { Request = request };
                 _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
@@ -434,7 +434,7 @@ namespace Parley.Core.Codex
         {
             var mode = request.Mode;
             var governed = thread.Governed;
-            var input = TurnInput(request);
+            var input = BuildInput(request);
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
             if (!governed && mode == PermissionMode.AcceptEdits)
             {
@@ -486,7 +486,7 @@ namespace Parley.Core.Codex
             return parameters;
         }
 
-        private static JArray TurnInput(TurnRequest request)
+        internal static JArray BuildInput(TurnRequest request)
         {
             var input = new JArray();
             if (request.Prompt.Length != 0 || request.Images.Count == 0)

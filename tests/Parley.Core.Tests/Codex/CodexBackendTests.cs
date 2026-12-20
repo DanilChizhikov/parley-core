@@ -555,6 +555,104 @@ public sealed class CodexBackendTests
         Assert.IsTrue(home.Disposed);
     }
 
+    [TestMethod]
+    public async Task DeferredQuestionsWaitForAnAnswerAndInvalidateEarlyPlans()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var lines = CodexReplay.Load("turn");
+        var request = Turn() with { Mode = PermissionMode.Plan, Input = new TurnInput() };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send("""
+            {"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"choice","type":"agentMessage","delivery":"async","text":"Choose a color?","questions":[{"title":"Choose a color?","options":["Blue","Green"]}]}}}
+            """);
+        SendPlan(process, lines);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+        Assert.IsFalse(running.IsCompleted);
+        var decision = new ApprovalDecision(true, """{"answers":{"choice:0":"Blue"}}""");
+        host.Approval.SetResult(decision);
+        var result = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        var call = host.Events.OfType<ApprovalRequested>().Single().Call;
+        Assert.AreEqual("AskUserQuestion", call.Name);
+        Assert.IsTrue(call.IsDeferredQuestion);
+        Assert.AreEqual(2, ToolQuestion.Parse(call.ArgumentsJson).Single().Choices.Count);
+        Assert.IsFalse(host.Events.OfType<BackendEventReceived>().Any(e => e.Event is TextDelta));
+    }
+
+    [TestMethod]
+    public async Task LiveInputTargetsActiveTurnAndWaitsForAcknowledgement()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var input = new TurnInput();
+        var request = Turn() with { Input = input };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        var sending = input.SendAsync("More", []);
+        var steer = await ExpectMethodAsync(process, "turn/steer", token);
+        Assert.AreEqual("turn-example", (string?)steer["params"]!["expectedTurnId"]);
+        Assert.IsFalse(sending.IsCompleted);
+        var reply = new JsonObject { ["id"] = steer["id"]!.DeepClone(), ["result"] = new JsonObject { ["turnId"] = "turn-example" } };
+        process.Send(reply.ToJsonString());
+        Assert.AreEqual(InputDelivery.Delivered, await sending.WaitAsync(token));
+        process.Send(lines[15]);
+        await running.WaitAsync(token);
+        Assert.IsFalse(input.Available);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ForeignEventsDoNotCloseTheInputAndMissingAcknowledgementsAreNotReplayed(bool rejected)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var input = new TurnInput();
+        var request = Turn() with { Input = input };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send("""{"method":"turn/completed","params":{"threadId":"other","turn":{"id":"other","status":"completed"}}}""");
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        Assert.IsTrue(input.Available);
+        var sending = input.SendAsync("Extra", []);
+        var steer = await ExpectMethodAsync(process, "turn/steer", token);
+        Assert.AreEqual(InputDelivery.Rejected, await input.SendAsync("Duplicate", []));
+        if (rejected)
+        {
+            var reply = new JsonObject { ["id"] = steer["id"]!.DeepClone(), ["error"] = new JsonObject() };
+            process.Send(reply.ToJsonString());
+        }
+        process.Send(lines[15]);
+        await running.WaitAsync(token);
+        var expected = rejected ? InputDelivery.Rejected : InputDelivery.Unconfirmed;
+        Assert.AreEqual(expected, await sending.WaitAsync(token));
+        Assert.IsFalse(host.Events.Any(item => item is BackendEventReceived { Event: BackendNotice { Code: TurnInput.Notice } }));
+    }
+
     private static async Task OpenThreadAsync(CodexReplay process, string[] lines, CancellationToken token)
     {
         var replay = new OpeningReplay(process, lines);

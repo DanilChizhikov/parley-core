@@ -31,6 +31,7 @@ namespace Parley.Core
             var record = new SessionRecord("turn_started", started.TurnId)
             {
                 Prompt = request.Continuation ? string.Empty : request.Prompt,
+                Code = !request.Continuation && request.Input != null ? TurnInput.PendingNotice : null,
                 ImageCount = !request.Continuation && request.Images.Count > 0 ? request.Images.Count : null,
                 Mode = request.Mode.ToString()
             };

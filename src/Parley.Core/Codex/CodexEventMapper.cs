@@ -15,6 +15,10 @@ namespace Parley.Core.Codex
 
         internal string? PlanText { get; private set; }
 
+        internal bool Interactive { get; set; }
+
+        internal bool HasDeferredQuestions { get; private set; }
+
         private JToken? _usageTotal;
 
         public CodexEventMapper(IAgentSink sink)
@@ -33,6 +37,26 @@ namespace Parley.Core.Codex
             {
                 var usage = parameters["tokenUsage"] as JObject;
                 await PublishUsageAsync(usage, token).ConfigureAwait(false);
+                return;
+            }
+
+            if (Interactive && method == "item/completed" && parameters["item"] is JObject item &&
+                (string?)item["type"] == "agentMessage" && (string?)item["id"] is { } id &&
+                item["questions"] is JArray { Count: > 0 } questions)
+            {
+                var call = DeferredQuestion(id, questions);
+                if (call != null)
+                {
+                    HasDeferredQuestions = true;
+                    _items.Remove(id);
+                    _textStreams.Remove(id);
+                    await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            if (HasDeferredQuestions && (method == "turn/plan/updated" || (string?)parameters["item"]?["type"] == "plan"))
+            {
                 return;
             }
 
@@ -60,10 +84,45 @@ namespace Parley.Core.Codex
             }
         }
 
+        private static ToolCall? DeferredQuestion(string id, JArray source)
+        {
+            var questions = new JArray();
+            for (var index = 0; index < source.Count; index++)
+            {
+                if (source[index] is not JObject entry || (string?)entry["title"] is not { Length: > 0 } title)
+                {
+                    continue;
+                }
+
+                var options = new JArray();
+                if (entry["options"] is JArray choices)
+                {
+                    for (var i = 0; i < choices.Count; i++)
+                    {
+                        if (choices[i].Type == JTokenType.String)
+                        {
+                            options.Add(new JObject { ["label"] = (string?)choices[i] });
+                        }
+                    }
+                }
+
+                var key = (string?)entry["id"] ?? $"{id}:{index}";
+                questions.Add(new JObject { ["id"] = key, ["question"] = title, ["options"] = options });
+            }
+
+            var json = new JObject { ["questions"] = questions }.ToString(Formatting.None);
+            return questions.Count == 0 ? null : new ToolCall(id, "AskUserQuestion", json) { IsDeferredQuestion = true };
+        }
+
         private TextDelta? Text(JObject parameters)
         {
             if ((string?)parameters["itemId"] is string id)
             {
+                if (Interactive && FindItem(id)?["questions"] is JArray { Count: > 0 })
+                {
+                    return null;
+                }
+
                 _textStreams.Add(id);
             }
 
