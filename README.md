@@ -106,10 +106,13 @@ static async Task<TurnFinished> RunAsync(
 
 This example keeps the session in memory. To persist turns in your host, create a session binding as described in the [session storage guide](docs/session-storage.md).
 
-### Unity host integration in 0.5.1
+### Host integration
 
 - Set `SessionCreateRequest.UseSessionScopedLease` for new conversations that should run in parallel within the same project. Each session has its own write ownership and execution lock. Use `FileSessionStore.ImportAsync` with session metadata and history records to migrate an existing transcript. Upgrade readers before using session-scoped metadata.
-- Use `ReadModelsAsync` to populate model selection from the native Claude Code or Codex profile. Set `SessionContext.ForkBackendSessionId` on the first turn of a fork, then keep the new ID from `BackendSessionStarted` for resume. The [API compatibility guide](docs/api-compatibility.md) covers native Codex setup and host tool permissions.
+- Use `ReadModelsAsync` to populate model selection from the native Claude Code or Codex profile. Use `BackendModel.ReasoningEfforts` when supplied to show the selected model's effort levels. Check `SupportsUltracode` for Claude Code and `SupportsPersistent` for Codex before offering those options.
+- Set `SessionContext.ForkBackendSessionId` on the first turn of a fork, then keep the new ID from `BackendSessionStarted` for resume. The [API compatibility guide](docs/api-compatibility.md) covers native Codex setup and host tool permissions.
+- To send a follow-up during an active native Claude Code or Codex turn, set `TurnRequest.Input` to a new `TurnInput` for that turn. Check `Available` before calling `SendAsync` and use its `InputDelivery` result to show whether delivery was confirmed.
+- Implement `IBackgroundActivityHost` to receive Claude Code background task updates. When Claude starts a turn after a background task finishes, run a turn with `TurnRequest.Continuation` to receive its output.
 - Handle `UsageReported` for token counts, including cache and reasoning details when the backend supplies them. Handle `ContextUsageReported` for used tokens and window size. Set `ClaudeOptions.ReportContextUsage` to request Claude's context summary. Codex reports context usage when it provides a window size, and the OpenAI-compatible adapter reports an estimate.
 - Handle `PlanLimitsReported` for Claude Code and Codex usage percentages and reset times when available. Call `ReadPlanLimitsAsync` on either adapter to query the profile separately from a turn.
 

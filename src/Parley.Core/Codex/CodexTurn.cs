@@ -22,6 +22,7 @@ namespace Parley.Core.Codex
         private Task _dispatch = Task.CompletedTask;
         private string? _turnId;
         private string? _terminal;
+        internal TurnRequest? Request { get; init; }
         private int _startId;
         private string? _failureCode;
 
@@ -40,6 +41,7 @@ namespace Parley.Core.Codex
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             try
             {
+                _mapper.Interactive = !_governed && Request?.Input != null && mode != PermissionMode.DontAsk;
                 _startId = await _rpc.SendRequestAsync("turn/start", start, token).ConfigureAwait(false);
                 var scope = new DispatchScope(mode, lifetime.Token);
                 var accepted = false;
@@ -59,6 +61,28 @@ namespace Parley.Core.Codex
                         var response = CodexRpc.Result(message, "codex_turn_start_failed");
                         SetTurnId(response["turn"] as JObject);
                         accepted = true;
+                        if (!_governed && Request?.Input is { } input)
+                        {
+                            var notice = input.Accept();
+                            _dispatch = PublishAfterAsync(_dispatch, notice, lifetime.Token);
+                            if (_terminal == null)
+                            {
+                                input.Open(Request, (id, followUp) => SteerAsync((threadId, id), followUp, lifetime.Token));
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    if (message["method"] == null && message["id"]?.Type == JTokenType.String)
+                    {
+                        var delivered = message["error"] == null && (string?)message["result"]?["turnId"] == _turnId;
+                        if (Request?.Input is { } active)
+                        {
+                            var reply = ((string?)message["id"], delivered);
+                            _dispatch = active.ConfirmAsync(reply, _dispatch, (_sink, lifetime.Token));
+                        }
+
                         continue;
                     }
 
@@ -121,7 +145,7 @@ namespace Parley.Core.Codex
                     throw new AgentBackendException(code, "Codex did not complete the turn.");
                 }
 
-                if (mode == PermissionMode.Plan && !string.IsNullOrWhiteSpace(_mapper.PlanText))
+                if (mode == PermissionMode.Plan && !_mapper.HasDeferredQuestions && !string.IsNullOrWhiteSpace(_mapper.PlanText))
                 {
                     var arguments = new JObject { ["plan"] = _mapper.PlanText };
                     var json = arguments.ToString(Newtonsoft.Json.Formatting.None);
@@ -144,6 +168,7 @@ namespace Parley.Core.Codex
             finally
             {
                 lifetime.Cancel();
+                Request?.Input?.Close();
                 _approvals.Dispose();
                 try
                 {
@@ -154,6 +179,20 @@ namespace Parley.Core.Codex
                 }
             }
         }
+        private async Task SteerAsync((string Thread, string Id) target, TurnRequest request, CancellationToken token)
+        {
+            var input = CodexBackend.BuildInput(request);
+            var parameters = new JObject { ["threadId"] = target.Thread, ["expectedTurnId"] = _turnId, ["input"] = input };
+            var message = new JObject { ["method"] = "turn/steer", ["id"] = target.Id, ["params"] = parameters };
+            await _rpc.SendAsync(message, token).ConfigureAwait(false);
+        }
+
+        private async Task PublishAfterAsync(Task previous, BackendNotice notice, CancellationToken token)
+        {
+            await previous.ConfigureAwait(false);
+            await _sink.PublishAsync(notice, token).ConfigureAwait(false);
+        }
+
 
         private bool IsInScope(string threadId, string? method, JObject parameters)
         {
@@ -201,6 +240,7 @@ namespace Parley.Core.Codex
 
             var turn = parameters["turn"] as JObject;
             _terminal = (string?)turn?["status"] ?? "unknown";
+            Request?.Input?.Close();
             _rpc.MarkTerminal();
             _approvals.Dispose();
             var error = turn?["error"] as JObject;

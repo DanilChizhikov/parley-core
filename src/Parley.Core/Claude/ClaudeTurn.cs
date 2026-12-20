@@ -12,41 +12,46 @@ namespace Parley.Core.Claude
         private readonly ClaudeTransport _transport;
         private readonly ClaudeRoute _route;
         private readonly IAgentSink _sink;
-        private readonly PermissionMode _mode;
         private readonly bool _nativeTools;
         private readonly bool _hasPolicy;
         private readonly SdkMcpBridge _bridge;
         private readonly ClaudeStreamMapper _mapper;
         private readonly Dictionary<string, PendingControl> _pending = new Dictionary<string, PendingControl>();
-        private readonly ClaudeTurnBoundary _boundary;
+        private readonly string? _promptId;
 
         internal bool CanReplay { get; private set; } = true;
+        internal TurnInput? Input { get; init; }
+        internal PermissionMode Mode => _bridge.Mode;
+        internal bool RestartForBypass => _bypassReview != null;
 
+        private ClaudeTurnBoundary _boundary;
+        private string? _bypassReview;
         private Task _mapped = Task.CompletedTask;
         private bool _rateLimited;
         private bool _authenticationFailed;
+        private Task _questions = Task.CompletedTask;
 
         internal ClaudeTurn((ClaudeTransport Transport, ClaudeRoute Route) stream, IAgentSink sink, ToolPolicy policy, string? promptId)
         {
             _transport = stream.Transport;
             _route = stream.Route;
             _sink = sink;
-            _mode = policy.Mode;
             _nativeTools = policy.NativeTools;
             _hasPolicy = policy.Bridge.Policy is not null;
             _bridge = new SdkMcpBridge(policy.Bridge, sink, policy.Mode);
             _mapper = new ClaudeStreamMapper(sink);
             _boundary = new ClaudeTurnBoundary(promptId);
+            _promptId = promptId;
         }
 
         internal async Task<JObject> ReadAsync(CancellationToken token)
         {
+            JObject? completed = null;
+            DateTime deadline = default;
             try
             {
                 while (true)
                 {
-                    // A continuation opened only to answer a subagent's request ends once nothing is waiting on it.
-                    // The subagent keeps running in the background; its later output is progress, not part of the turn.
                     var controlOnly = _route.Continuation && !_boundary.HasOutput;
                     if (controlOnly && AllControlsAnswered())
                     {
@@ -54,14 +59,54 @@ namespace Parley.Core.Claude
                     }
 
                     var wait = controlOnly ? ControlOnlyIdle : Timeout.InfiniteTimeSpan;
+                    if (completed != null)
+                    {
+                        wait = deadline - DateTime.UtcNow;
+                        if (wait <= TimeSpan.Zero)
+                        {
+                            return completed;
+                        }
+                    }
                     var message = await _route.ReadAsync(wait, token).ConfigureAwait(false);
                     if (message is null)
                     {
+                        if (completed != null)
+                        {
+                            return completed;
+                        }
                         continue;
+                    }
+
+                    if (Input != null && message["isReplay"]?.Type == JTokenType.Boolean)
+                    {
+                        ConfirmInput((string?)message["uuid"], token);
+                    }
+
+                    if (Input != null && message["user_message_uuids"] is JArray ids)
+                    {
+                        for (var i = 0; i < ids.Count; i++)
+                        {
+                            ConfirmInput((string?)ids[i], token);
+                        }
+                    }
+
+                    if (completed != null && Input?.PendingId == null)
+                    {
+                        completed = null;
                     }
 
                     if (_boundary.Ends(message))
                     {
+                        if (Input?.PendingId is { } pendingId && (string?)message["type"] == "result" &&
+                            (bool?)message["is_error"] != true && completed == null)
+                        {
+                            CanReplay = false;
+                            completed = message;
+                            deadline = DateTime.UtcNow.AddSeconds(2);
+                            _mapped = FinishMappingResponseAsync(_mapped, message, token);
+                            _boundary = new ClaudeTurnBoundary(pendingId);
+                            continue;
+                        }
                         if ((string?)message["type"] == "result")
                         {
                             _mapped = MapAfterAsync(_mapped, message, token);
@@ -109,7 +154,6 @@ namespace Parley.Core.Claude
                         case "user" when message["isReplay"]?.Type == JTokenType.Boolean:
                             break;
                         case "result":
-                            // A result for a turn the CLI ran before taking this prompt, such as a task notification.
                             CanReplay = false;
                             _mapped = MapAfterAsync(_mapped, ClaudeTurnBoundary.WithoutText(message), token);
                             break;
@@ -126,11 +170,11 @@ namespace Parley.Core.Claude
             }
             finally
             {
+                Input?.Close();
                 await FinishAsync().ConfigureAwait(false);
             }
         }
 
-        /// <summary>After an interrupt, reads until the CLI closes the turn. Returns false if it does not in time.</summary>
         internal async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken token)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -194,9 +238,15 @@ namespace Parley.Core.Claude
 
             var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
             var request = message["request"] as JObject ?? new JObject();
-            var respond = new ControlRequest(id, request, _mapped);
+            var name = (string?)request["tool_name"];
+            var earlyPlan = name == "ExitPlanMode" && !_questions.IsCompleted;
+            var respond = new ControlRequest(id, request, _mapped) { EarlyPlan = earlyPlan };
             var pending = new PendingControl(cancellation);
             pending.Response = RespondAsync(respond, pending);
+            if (name == "AskUserQuestion")
+            {
+                _questions = Task.WhenAll(_questions, pending.Response);
+            }
             _pending.Add(id, pending);
         }
 
@@ -208,6 +258,12 @@ namespace Parley.Core.Claude
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
+                    case "can_use_tool" when control.EarlyPlan:
+                        await _questions.ConfigureAwait(false);
+                        var revise = new ApprovalDecision(false, Message: "Revise the plan using the answers before requesting approval.");
+                        var rejected = ClaudeWire.Permission(revise, new JObject());
+                        response = ClaudeWire.Reply(control.Id, rejected);
+                        break;
                     case "can_use_tool" when _hasPolicy && (!_nativeTools || IsMcpTool(control.Body)):
                         var authorized = _bridge.IsGovernedMcpTool((string?)control.Body["tool_name"]);
                         var requestInput = control.Body["input"] as JObject ?? new JObject();
@@ -215,8 +271,8 @@ namespace Parley.Core.Claude
                         var outcome = ClaudeWire.Permission(forwarding, requestInput);
                         response = ClaudeWire.Reply(control.Id, outcome);
                         break;
-                    case "can_use_tool" when _mode == PermissionMode.DontAsk ||
-                        (_mode == PermissionMode.Plan && (string?)control.Body["tool_name"] is not ("AskUserQuestion" or "ExitPlanMode")):
+                    case "can_use_tool" when Mode == PermissionMode.DontAsk ||
+                        (Mode == PermissionMode.Plan && (string?)control.Body["tool_name"] is not ("AskUserQuestion" or "ExitPlanMode")):
                         var denial = new JObject
                         {
                             ["behavior"] = "deny",
@@ -231,11 +287,25 @@ namespace Parley.Core.Claude
                         var arguments = ClaudeWire.Serialize(input);
                         var toolId = (string?)control.Body["tool_use_id"] ?? control.Id;
                         var call = new ToolCall(toolId, name, arguments) { IsPlanReview = name == "ExitPlanMode" };
-                        var approval = _mode == PermissionMode.BypassPermissions &&
+                        var approval = Mode == PermissionMode.BypassPermissions &&
                             name is not ("AskUserQuestion" or "EnterPlanMode" or "ExitPlanMode")
                             ? new ApprovalDecision(true)
                             : await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
+                        if (call.IsPlanReview && approval.Allowed && approval.ApprovedMode is PermissionMode.Manual or PermissionMode.AcceptEdits)
+                        {
+                            _bridge.Mode = approval.ApprovedMode.Value;
+                        }
+
                         var permission = ClaudeWire.Permission(approval, input, name);
+                        if (call.IsPlanReview && approval.Allowed && approval.ApprovedMode == PermissionMode.BypassPermissions)
+                        {
+                            _bypassReview = toolId;
+                            permission = new JObject
+                            {
+                                ["behavior"] = "deny", ["interrupt"] = true,
+                                ["message"] = "The host will resume the approved plan in a verified worktree."
+                            };
+                        }
                         response = ClaudeWire.Reply(control.Id, permission);
                         break;
                     case "mcp_message":
@@ -251,7 +321,6 @@ namespace Parley.Core.Claude
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
-                // The process outlives the turn, so a request the CLI still waits on must get an answer.
                 if (!pending.Withdrawn)
                 {
                     await AnswerAbandonedAsync(control).ConfigureAwait(false);
@@ -282,9 +351,56 @@ namespace Parley.Core.Claude
         private static bool IsMcpTool(JObject request) =>
             ((string?)request["tool_name"])?.StartsWith("mcp__", StringComparison.Ordinal) == true;
 
+        private void ConfirmInput(string? id, CancellationToken token)
+        {
+            if (Input == null || id == null)
+            {
+                return;
+            }
+            if (id == _promptId)
+            {
+                if (!Input.Accepted)
+                {
+                    var notice = Input.Accept();
+                    _mapped = ReportInputAsync(_mapped, notice, token);
+                }
+                return;
+            }
+
+            if (Input.PendingId == id)
+            {
+                CanReplay = false;
+                _mapped = Input.ConfirmAsync((id, true), _mapped, (_sink, token));
+            }
+        }
+
+        private async Task ReportInputAsync(Task previous, BackendNotice notice, CancellationToken token)
+        {
+            await previous.ConfigureAwait(false);
+            await _sink.PublishAsync(notice, token).ConfigureAwait(false);
+        }
+
+        private async Task FinishMappingResponseAsync(Task previous, JObject message, CancellationToken token)
+        {
+            await MapAfterAsync(previous, message, token).ConfigureAwait(false);
+            _mapper.BeginResponse();
+        }
+
         private async Task MapAfterAsync(Task previous, JObject message, CancellationToken token)
         {
             await previous.ConfigureAwait(false);
+            if (_bypassReview != null && (string?)message["type"] == "user" && message["message"]?["content"] is JArray blocks)
+            {
+                for (var index = 0; index < blocks.Count; index++)
+                {
+                    if (blocks[index] is JObject result && (string?)result["type"] == "tool_result" &&
+                        (string?)result["tool_use_id"] == _bypassReview)
+                    {
+                        result["is_error"] = false;
+                        result["content"] = "Plan approved. Resuming in the verified worktree.";
+                    }
+                }
+            }
             await _mapper.HandleAsync(message, token).ConfigureAwait(false);
         }
 
@@ -312,7 +428,10 @@ namespace Parley.Core.Claude
 
         internal sealed record ToolPolicy(PermissionMode Mode, SdkMcpBridge.Binding Bridge, bool NativeTools);
 
-        private sealed record ControlRequest(string Id, JObject Body, Task After);
+        private sealed record ControlRequest(string Id, JObject Body, Task After)
+        {
+            internal bool EarlyPlan { get; init; }
+        }
 
         private sealed class PendingControl
         {

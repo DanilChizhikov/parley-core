@@ -22,6 +22,8 @@ namespace Parley.Core.Claude
             _sink = sink;
         }
 
+        internal void BeginResponse() => _hasText = false;
+
         internal async Task HandleAsync(JObject message, CancellationToken token)
         {
             var events = new List<BackendEvent>();
@@ -147,10 +149,6 @@ namespace Parley.Core.Claude
             }
         }
 
-        /// <summary>
-        /// Finds the streamed block a complete assistant block repeats. The CLI may send one assistant message per
-        /// content block, so a block's position in that message need not match its stream index.
-        /// </summary>
         private BlockKey Streamed(BlockKey position, bool reasoning, string text)
         {
             if (_streamed.TryGetValue(position, out var exact) && exact.IsReasoning == reasoning &&

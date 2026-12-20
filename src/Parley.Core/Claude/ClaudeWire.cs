@@ -97,7 +97,15 @@ namespace Parley.Core.Claude
                 return new JObject { ["behavior"] = "deny", ["message"] = "Invalid approved tool input." };
             }
 
-            return new JObject { ["behavior"] = "allow", ["updatedInput"] = input };
+            var response = new JObject { ["behavior"] = "allow", ["updatedInput"] = input };
+            if (tool == "ExitPlanMode" && decision.ApprovedMode is PermissionMode.Manual or PermissionMode.AcceptEdits)
+            {
+                var mode = decision.ApprovedMode == PermissionMode.Manual ? "default" : "acceptEdits";
+                var update = new JObject { ["type"] = "setMode", ["mode"] = mode, ["destination"] = "session" };
+                response["updatedPermissions"] = new JArray(update);
+            }
+
+            return response;
         }
     }
 }

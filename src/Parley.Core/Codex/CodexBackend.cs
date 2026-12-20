@@ -121,7 +121,7 @@ namespace Parley.Core.Codex
                 }
 
                 var execution = (policy, governance is not null);
-                var turn = new CodexTurn(rpc, sink, execution);
+                var turn = new CodexTurn(rpc, sink, execution) { Request = request };
                 _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
@@ -193,18 +193,29 @@ namespace Parley.Core.Codex
                 }
 
                 var model = new BackendModel(id, (string?)item["displayName"] ?? id, (string?)item["description"]);
-                catalog.Models.Add(model);
+                var supported = new List<string>();
                 if (item["supportedReasoningEfforts"] is JArray efforts)
                 {
                     for (var j = 0; j < efforts.Count; j++)
                     {
-                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort &&
-                            !catalog.Efforts.Contains(effort))
+                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort)
                         {
-                            catalog.Efforts.Add(effort);
+                            if (effort == "persistent")
+                            {
+                                model = model with { SupportsPersistent = true };
+                                continue;
+                            }
+
+                            supported.Add(effort);
+                            if (!catalog.Efforts.Contains(effort))
+                            {
+                                catalog.Efforts.Add(effort);
+                            }
                         }
                     }
                 }
+
+                catalog.Models.Add(model with { ReasoningEfforts = item["supportedReasoningEfforts"] is JArray ? supported : null });
             }
         }
 
@@ -429,7 +440,7 @@ namespace Parley.Core.Codex
         {
             var mode = request.Mode;
             var governed = thread.Governed;
-            var input = TurnInput(request);
+            var input = BuildInput(request);
             var sandbox = new JObject { ["type"] = "readOnly", ["networkAccess"] = false };
             if (!governed && mode == PermissionMode.AcceptEdits)
             {
@@ -481,7 +492,7 @@ namespace Parley.Core.Codex
             return parameters;
         }
 
-        private static JArray TurnInput(TurnRequest request)
+        internal static JArray BuildInput(TurnRequest request)
         {
             var input = new JArray();
             if (request.Prompt.Length != 0 || request.Images.Count == 0)

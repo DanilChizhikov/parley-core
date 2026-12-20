@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.8.0] - 2026-12-20
+
+### Added
+
+- Embedded hosts can send follow-up prompts and images during an active native Claude Code or Codex turn through `TurnRequest.Input`. `TurnInput.SendAsync` reports `Delivered`, `Rejected`, or `Unconfirmed`.
+- Native Claude Code and Codex model catalogs expose reasoning effort levels per model through `BackendModel.ReasoningEfforts` when the backend reports them.
+- Interactive native Codex turns expose deferred questions to the host as `AskUserQuestion` calls with `IsDeferredQuestion` set. The host can use the answers to start a follow-up turn.
+- Claude Code hosts can set `ApprovalDecision.ApprovedMode` on an approved plan review. Manual and Accept Edits continue in the selected mode. Bypass Permissions ends the planning process and emits `ClaudeCodeBackend.PlanRestartNotice` after successful completion so the host can resume the plan.
+
+### Changed
+
+- Claude Code model discovery reports Ultracode availability through `BackendModel.SupportsUltracode`. Configure it with `ClaudeOptions.Ultracode` independently of `ClaudeOptions.Effort`.
+- Codex model discovery reports `persistent` through `BackendModel.SupportsPersistent` and excludes it from the discovered effort lists. Hosts select it through `CodexOptions.ReasoningEffort`, including for plan turns.
+
+### Fixed
+
+- Plans produced before user questions are answered are kept out of review. Claude Code asks for a revised plan after the answers, and Codex suppresses stale plan updates and the final review when it emits deferred questions.
+- An early Claude Code result no longer hides response text produced after a follow-up prompt.
+- Stored turns now record prompt acceptance when reasoning is the first output, preserving the accepted prompt in session history if the turn is then cancelled.
+
 ## [0.7.0] - 2026-12-18
 
 ### Added
