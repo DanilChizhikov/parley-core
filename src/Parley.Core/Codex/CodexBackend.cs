@@ -193,18 +193,23 @@ namespace Parley.Core.Codex
                 }
 
                 var model = new BackendModel(id, (string?)item["displayName"] ?? id, (string?)item["description"]);
-                catalog.Models.Add(model);
+                var supported = new List<string>();
                 if (item["supportedReasoningEfforts"] is JArray efforts)
                 {
                     for (var j = 0; j < efforts.Count; j++)
                     {
-                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort &&
-                            !catalog.Efforts.Contains(effort))
+                        if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort)
                         {
-                            catalog.Efforts.Add(effort);
+                            supported.Add(effort);
+                            if (!catalog.Efforts.Contains(effort))
+                            {
+                                catalog.Efforts.Add(effort);
+                            }
                         }
                     }
                 }
+
+                catalog.Models.Add(model with { ReasoningEfforts = item["supportedReasoningEfforts"] is JArray ? supported : null });
             }
         }
 

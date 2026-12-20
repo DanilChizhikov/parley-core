@@ -290,9 +290,26 @@ namespace Parley.Core.Claude
                 .Select(model =>
                 {
                     var id = (string)model["value"]!;
-                    return new BackendModel(id, (string?)model["displayName"] ?? id, (string?)model["description"]);
+                    var entry = new BackendModel(id, (string?)model["displayName"] ?? id, (string?)model["description"]);
+                    if ((bool?)model["supportsEffort"] == false)
+                    {
+                        return entry with { ReasoningEfforts = Array.Empty<string>() };
+                    }
+
+                    if (model["supportedEffortLevels"] is not JArray levels)
+                    {
+                        return entry;
+                    }
+
+                    var supported = levels.Values<string>().OfType<string>().Distinct().ToList();
+                    if (supported.Contains("xhigh") && !supported.Contains("ultracode"))
+                    {
+                        supported.Add("ultracode");
+                    }
+
+                    return entry with { ReasoningEfforts = supported };
                 }).ToArray() ?? Array.Empty<BackendModel>();
-            var efforts = new[] { "low", "medium", "high", "xhigh", "max" };
+            var efforts = new[] { "low", "medium", "high", "xhigh", "max", "ultracode" };
             return new BackendModelCatalog(models, efforts);
         }
 
