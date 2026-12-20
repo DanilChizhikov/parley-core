@@ -10,6 +10,7 @@ namespace Parley.Core.Claude
 {
     public sealed class ClaudeCodeBackend : IAgentBackend, IBackgroundActivitySource
     {
+        private static readonly Version UltracodeToggleVersion = new Version(2, 1, 284);
         private readonly IProcessRunner _processRunner;
         private readonly ClaudeOptions _options;
         private readonly ISecretStore? _secrets;
@@ -298,6 +299,10 @@ namespace Parley.Core.Claude
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
             await using var conversation = await StartDetachedAsync(request, bridge, cancellationToken).ConfigureAwait(false);
             var response = await InitializeAsync(conversation, cancellationToken).ConfigureAwait(false);
+            var version = (string?)response?["claude_code_version"];
+            var workflowsDisabled = Environment.GetEnvironmentVariable("CLAUDE_CODE_DISABLE_WORKFLOWS");
+            var hasToggle = Version.TryParse(version, out var cli) && cli >= UltracodeToggleVersion &&
+                workflowsDisabled != "1" && !string.Equals(workflowsDisabled, "true", StringComparison.OrdinalIgnoreCase);
             var models = (response?["models"] as JArray)?.OfType<JObject>()
                 .Where(model => !string.IsNullOrWhiteSpace((string?)model["value"]))
                 .Select(model =>
@@ -314,15 +319,14 @@ namespace Parley.Core.Claude
                         return entry;
                     }
 
-                    var supported = levels.Values<string>().OfType<string>().Distinct().ToList();
-                    if (supported.Contains("xhigh") && !supported.Contains("ultracode"))
+                    var supported = levels.Values<string>().OfType<string>().Where(level => level != "ultracode").Distinct().ToArray();
+                    return entry with
                     {
-                        supported.Add("ultracode");
-                    }
-
-                    return entry with { ReasoningEfforts = supported };
+                        ReasoningEfforts = supported,
+                        SupportsUltracode = hasToggle && supported.Contains("xhigh")
+                    };
                 }).ToArray() ?? Array.Empty<BackendModel>();
-            var efforts = new[] { "low", "medium", "high", "xhigh", "max", "ultracode" };
+            var efforts = new[] { "low", "medium", "high", "xhigh", "max" };
             return new BackendModelCatalog(models, efforts);
         }
 
@@ -418,6 +422,10 @@ namespace Parley.Core.Claude
 
 
             settings["disableAllHooks"] = true;
+            if (_options.Ultracode is { } ultracode)
+            {
+                settings["ultracode"] = ultracode;
+            }
             if (policy is null && _options.RequestApprovalForTools is { Count: > 0 } tools)
             {
                 var ask = new JArray();

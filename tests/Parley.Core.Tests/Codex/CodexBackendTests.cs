@@ -10,6 +10,56 @@ namespace Parley.Core.Tests;
 public sealed class CodexBackendTests
 {
     [TestMethod]
+    public async Task PersistentIsAvailableOnlyOnTheAdvertisingModel()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var options = new CodexOptions();
+        await using var backend = new CodexBackend(process, options);
+        var discovery = backend.ReadModelsAsync("/project", token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send("""{"id":1,"result":{}}""");
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send("""{"id":2,"result":{"requiresOpenaiAuth":false}}""");
+        await ExpectMethodAsync(process, "model/list", token);
+        process.Send("""
+            {"id":3,"result":{"data":[{"model":"one","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"persistent"}]},{"model":"two"}]}}
+            """);
+
+        var catalog = await discovery.WaitAsync(token);
+
+        Assert.IsTrue(catalog.Models[0].SupportsPersistent);
+        Assert.IsFalse(catalog.Models[1].SupportsPersistent);
+        CollectionAssert.AreEqual(new[] { "low" }, catalog.Models[0].ReasoningEfforts!.ToArray());
+        CollectionAssert.AreEqual(new[] { "low" }, catalog.ReasoningEfforts.ToArray());
+    }
+
+    [TestMethod]
+    public async Task PersistentIsSentAsTheSingleEffortForPlanTurns()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var options = new CodexOptions { ReasoningEffort = "persistent" };
+        var backend = new CodexBackend(process, options);
+        var host = new TurnHost();
+        await using var session = new AgentSession(backend, host);
+        var request = Turn() with { Mode = PermissionMode.Plan };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        var start = await ExpectMethodAsync(process, "turn/start", token);
+        var parameters = start["params"]!;
+        Assert.AreEqual("persistent", parameters["effort"]!.GetValue<string>());
+        Assert.AreEqual("persistent", parameters["collaborationMode"]!["settings"]!["reasoning_effort"]!.GetValue<string>());
+        process.Send(lines[6]);
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+    }
+
+    [TestMethod]
     public async Task ListsModelsAcrossPagesBeforeOpeningAnyThread()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

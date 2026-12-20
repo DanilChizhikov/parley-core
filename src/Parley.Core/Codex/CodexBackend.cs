@@ -200,6 +200,12 @@ namespace Parley.Core.Codex
                     {
                         if ((string?)efforts[j]["reasoningEffort"] is { Length: > 0 } effort)
                         {
+                            if (effort == "persistent")
+                            {
+                                model = model with { SupportsPersistent = true };
+                                continue;
+                            }
+
                             supported.Add(effort);
                             if (!catalog.Efforts.Contains(effort))
                             {

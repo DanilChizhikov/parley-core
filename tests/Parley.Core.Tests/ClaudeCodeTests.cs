@@ -12,6 +12,57 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    [DataRow("2.1.283", false)]
+    [DataRow("2.1.284", true)]
+    [DataRow(null, false)]
+    public async Task UltracodeRequiresIndependentToggleAndModelSupport(string? version, bool enabled)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var payload = JObject.Parse("""
+            {"models":[{"value":"opus","supportedEffortLevels":["low","xhigh","max","ultracode"]},
+                       {"value":"older","supportedEffortLevels":["low","high","max"]}]}
+            """);
+        payload["claude_code_version"] = version;
+        var process = new RecoveryProcess(null, _ => Assert.Fail("Unexpected prompt."), payload);
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        await using var backend = new ClaudeCodeBackend(runner, options);
+
+        var catalog = await backend.ReadModelsAsync("/project", deadline.Token);
+
+        Assert.AreEqual(enabled, catalog.Models[0].SupportsUltracode);
+        Assert.IsFalse(catalog.Models[1].SupportsUltracode);
+        catalog.Models[0].ReasoningEfforts.Should().Equal("low", "xhigh", "max");
+        catalog.ReasoningEfforts.Should().NotContain("ultracode");
+    }
+
+    [TestMethod]
+    [DataRow("low", true)]
+    [DataRow("max", false)]
+    public async Task LaunchKeepsUltracodeSeparateFromEffort(string effort, bool enabled)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude") { Effort = effort, Ultracode = enabled };
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        var args = runner.Request!.Arguments;
+        args.Should().ContainSingle(arg => arg == $"--effort={effort}");
+        var argument = args.Single(arg => arg.StartsWith("--settings=", StringComparison.Ordinal));
+        var settings = JObject.Parse(argument["--settings=".Length..]);
+        Assert.AreEqual(enabled, (bool?)settings["ultracode"]);
+    }
+
+    [TestMethod]
     public async Task ReadsNativeModelsWithoutSendingAPrompt()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -196,7 +247,6 @@ public sealed class ClaudeCodeTests
 
         result.Status.Should().Be(TurnStatus.Cancelled);
         runner.Process.Interrupted.Should().BeTrue();
-        // The withdrawn approval is answered with a denial and the CLI ends its turn, so background work survives.
         runner.Process.Disposed.Should().BeFalse();
         host.Events.OfType<ApprovalSettled>().Should().ContainSingle(item => item.Outcome == ApprovalOutcome.Cancelled);
     }
