@@ -71,6 +71,34 @@ public sealed class SessionStorageTests
     }
 
     [TestMethod]
+    public async Task ReasoningPersistsPromptAcceptanceBeforeCancellation()
+    {
+        var metadata = await CreateAsync();
+        using var cancellation = new CancellationTokenSource();
+        var host = new Host();
+        var backend = new Backend(async (sink, token) =>
+        {
+            var reasoning = new ReasoningDelta("private reasoning");
+            await sink.PublishAsync(reasoning, token);
+            cancellation.Cancel();
+        });
+        var binding = new SessionBinding(_store, metadata);
+        await using var session = new AgentSession(backend, host, binding);
+        var context = metadata.CreateContext();
+        var request = new TurnRequest("prompt", context) { Input = new TurnInput() };
+
+        var result = await session.RunTurnAsync(request, cancellation.Token);
+
+        var entries = await ReadAsync(_store, metadata.Id);
+        Assert.AreEqual(TurnStatus.Cancelled, result.Status);
+        Assert.HasCount(3, entries);
+        Assert.AreEqual(TurnInput.PendingNotice, entries[0].Record.Code);
+        Assert.AreEqual(TurnInput.AcceptedNotice, entries[1].Record.Code);
+        Assert.AreEqual(nameof(TurnStatus.Cancelled), entries[2].Record.Status);
+        Assert.AreEqual(string.Empty, entries[1].Record.Text);
+    }
+
+    [TestMethod]
     [DataRow("partial-json")]
     [DataRow("partial-utf8")]
     [DataRow("valid-json")]

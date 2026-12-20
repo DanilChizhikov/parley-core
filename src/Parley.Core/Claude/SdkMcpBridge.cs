@@ -10,13 +10,13 @@ namespace Parley.Core.Claude
         private const string Server = "parley";
         private readonly Binding _binding;
         private readonly IAgentSink? _sink;
-        private readonly PermissionMode _mode;
+        internal PermissionMode Mode { get; set; }
 
         internal SdkMcpBridge(Binding binding, IAgentSink? sink, PermissionMode mode)
         {
             _binding = binding;
             _sink = sink;
-            _mode = mode;
+            Mode = mode;
         }
 
         internal static JObject Configuration(Binding binding)
@@ -30,7 +30,6 @@ namespace Parley.Core.Claude
             return new JObject { ["mcpServers"] = servers };
         }
 
-        /// <summary>Identifies the tool list the CLI received at startup; a different list needs a new process.</summary>
         internal static string Fingerprint(Binding binding) =>
             binding.IsConfigured ? ClaudeWire.Serialize(DescribeTools(binding)) : string.Empty;
 
@@ -123,7 +122,7 @@ namespace Parley.Core.Claude
                 return await InvokeGovernedAsync(parameters, policy, token).ConfigureAwait(false);
             }
 
-            if (_mode == PermissionMode.Plan)
+            if (Mode == PermissionMode.Plan)
             {
                 return Result("Host tools are disabled in Plan mode.", true);
             }
@@ -168,7 +167,7 @@ namespace Parley.Core.Claude
             var input = parameters["arguments"];
             var arguments = input is null ? "{}" : ClaudeWire.Serialize(input);
             var call = new ToolCall(id, name, arguments);
-            var turn = (Mode: _mode, Sink: _sink!);
+            var turn = (Mode, Sink: _sink!);
             var completed = await policy.DispatchAsync(call, turn, token).ConfigureAwait(false);
             return Result(completed.Result, completed.IsError);
         }

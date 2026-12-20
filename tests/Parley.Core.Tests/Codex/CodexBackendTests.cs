@@ -10,6 +10,56 @@ namespace Parley.Core.Tests;
 public sealed class CodexBackendTests
 {
     [TestMethod]
+    public async Task PersistentIsAvailableOnlyOnTheAdvertisingModel()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var options = new CodexOptions();
+        await using var backend = new CodexBackend(process, options);
+        var discovery = backend.ReadModelsAsync("/project", token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send("""{"id":1,"result":{}}""");
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send("""{"id":2,"result":{"requiresOpenaiAuth":false}}""");
+        await ExpectMethodAsync(process, "model/list", token);
+        process.Send("""
+            {"id":3,"result":{"data":[{"model":"one","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"persistent"}]},{"model":"two"}]}}
+            """);
+
+        var catalog = await discovery.WaitAsync(token);
+
+        Assert.IsTrue(catalog.Models[0].SupportsPersistent);
+        Assert.IsFalse(catalog.Models[1].SupportsPersistent);
+        CollectionAssert.AreEqual(new[] { "low" }, catalog.Models[0].ReasoningEfforts!.ToArray());
+        CollectionAssert.AreEqual(new[] { "low" }, catalog.ReasoningEfforts.ToArray());
+    }
+
+    [TestMethod]
+    public async Task PersistentIsSentAsTheSingleEffortForPlanTurns()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var options = new CodexOptions { ReasoningEffort = "persistent" };
+        var backend = new CodexBackend(process, options);
+        var host = new TurnHost();
+        await using var session = new AgentSession(backend, host);
+        var request = Turn() with { Mode = PermissionMode.Plan };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        var start = await ExpectMethodAsync(process, "turn/start", token);
+        var parameters = start["params"]!;
+        Assert.AreEqual("persistent", parameters["effort"]!.GetValue<string>());
+        Assert.AreEqual("persistent", parameters["collaborationMode"]!["settings"]!["reasoning_effort"]!.GetValue<string>());
+        process.Send(lines[6]);
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+    }
+
+    [TestMethod]
     public async Task ListsModelsAcrossPagesBeforeOpeningAnyThread()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -553,6 +603,111 @@ public sealed class CodexBackendTests
         }
 
         Assert.IsTrue(home.Disposed);
+    }
+
+    [TestMethod]
+    public async Task DeferredQuestionsWaitForAnAnswerAndInvalidateEarlyPlans()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost { HoldFirstApproval = true };
+        await using var session = CreateSession(process, host);
+        var lines = CodexReplay.Load("turn");
+        var request = Turn() with { Mode = PermissionMode.Plan, Input = new TurnInput() };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send("""
+            {"method":"item/started","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"plan-example","type":"plan"}}}
+            """);
+        process.Send("""
+            {"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"choice","type":"agentMessage","delivery":"async","text":"Choose a color?","questions":[{"title":"Choose a color?","options":["Blue","Green"]}]}}}
+            """);
+        SendPlan(process, lines);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+        Assert.IsFalse(running.IsCompleted);
+        var decision = new ApprovalDecision(true, """{"answers":{"choice:0":"Blue"}}""");
+        host.Approval.SetResult(decision);
+        var result = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        var call = host.Events.OfType<ApprovalRequested>().Single().Call;
+        Assert.AreEqual("AskUserQuestion", call.Name);
+        Assert.IsTrue(call.IsDeferredQuestion);
+        Assert.AreEqual(2, ToolQuestion.Parse(call.ArgumentsJson).Single().Choices.Count);
+        Assert.IsFalse(host.Events.OfType<BackendEventReceived>().Any(e => e.Event is TextDelta));
+        var completed = host.Events.OfType<BackendEventReceived>().Select(message => message.Event).OfType<ToolCompleted>().Single();
+        Assert.AreEqual("plan-example", completed.CallId);
+        Assert.AreEqual(string.Empty, completed.Result);
+        Assert.IsFalse(completed.IsError);
+    }
+
+    [TestMethod]
+    public async Task LiveInputTargetsActiveTurnAndWaitsForAcknowledgement()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var input = new TurnInput();
+        var request = Turn() with { Input = input };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        var sending = input.SendAsync("More", []);
+        var steer = await ExpectMethodAsync(process, "turn/steer", token);
+        Assert.AreEqual("turn-example", (string?)steer["params"]!["expectedTurnId"]);
+        Assert.IsFalse(sending.IsCompleted);
+        var reply = new JsonObject { ["id"] = steer["id"]!.DeepClone(), ["result"] = new JsonObject { ["turnId"] = "turn-example" } };
+        process.Send(reply.ToJsonString());
+        Assert.AreEqual(InputDelivery.Delivered, await sending.WaitAsync(token));
+        process.Send(lines[15]);
+        await running.WaitAsync(token);
+        Assert.IsFalse(input.Available);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ForeignEventsDoNotCloseTheInputAndMissingAcknowledgementsAreNotReplayed(bool rejected)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        var process = new CodexReplay();
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var input = new TurnInput();
+        var request = Turn() with { Input = input };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send("""{"method":"turn/completed","params":{"threadId":"other","turn":{"id":"other","status":"completed"}}}""");
+        process.Send(lines[6]);
+        process.Send(lines[7]);
+        await host.TextReceived.Task.WaitAsync(token);
+        Assert.IsTrue(input.Available);
+        var sending = input.SendAsync("Extra", []);
+        var steer = await ExpectMethodAsync(process, "turn/steer", token);
+        Assert.AreEqual(InputDelivery.Rejected, await input.SendAsync("Duplicate", []));
+        if (rejected)
+        {
+            var reply = new JsonObject { ["id"] = steer["id"]!.DeepClone(), ["error"] = new JsonObject() };
+            process.Send(reply.ToJsonString());
+        }
+        process.Send(lines[15]);
+        await running.WaitAsync(token);
+        var expected = rejected ? InputDelivery.Rejected : InputDelivery.Unconfirmed;
+        Assert.AreEqual(expected, await sending.WaitAsync(token));
+        Assert.IsFalse(host.Events.Any(item => item is BackendEventReceived { Event: BackendNotice { Code: TurnInput.Notice } }));
     }
 
     private static async Task OpenThreadAsync(CodexReplay process, string[] lines, CancellationToken token)

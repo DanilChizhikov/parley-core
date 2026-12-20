@@ -8,13 +8,11 @@ using Newtonsoft.Json.Linq;
 
 namespace Parley.Core.Claude
 {
-    /// <summary>
-    /// Runs Claude Code through <c>claude -p</c> in stream-json mode. One process serves the session across turns, so
-    /// background tasks keep running between turns. Output the CLI produces on its own (after a background task
-    /// finishes) is reported through <see cref="IBackgroundActivityHost"/> and received with a continuation turn.
-    /// </summary>
     public sealed class ClaudeCodeBackend : IAgentBackend, IBackgroundActivitySource
     {
+        public const string PlanRestartNotice = "claude_plan_restart";
+
+        private static readonly Version UltracodeToggleVersion = new Version(2, 1, 284);
         private readonly IProcessRunner _processRunner;
         private readonly ClaudeOptions _options;
         private readonly ISecretStore? _secrets;
@@ -37,7 +35,6 @@ namespace Parley.Core.Claude
 
         public IReadOnlyList<BackgroundTask> BackgroundTasks => _conversation?.BackgroundTasks ?? Array.Empty<BackgroundTask>();
 
-        /// <summary>True while a Claude process is running for this backend.</summary>
         public bool IsRunning => _conversation?.IsAlive == true;
 
         public void AttachActivityHost(IBackgroundActivityHost? host)
@@ -112,13 +109,25 @@ namespace Parley.Core.Claude
                     var promptId = Guid.NewGuid().ToString("D");
                     var user = ClaudeWire.UserMessage(request, _sessionId, promptId);
                     route = current.OpenRoute(false);
-                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId);
+                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId) { Input = request.Input };
                     cancellationToken.ThrowIfCancellationRequested();
                     dispatched = true;
                     await current.Transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
+                    if (useNative && request.Input is { } input)
+                    {
+                        input.Open(request, (id, followUp) =>
+                        {
+                            var message = ClaudeWire.UserMessage(followUp, _sessionId, id);
+                            message["priority"] = "next";
+                            return current.Transport.WriteAsync(message, cancellationToken);
+                        });
+                    }
+
                     var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    _mode = turn.Mode;
                     current.CloseRoute(route);
-                    await CompleteAsync(current, result, sink, cancellationToken).ConfigureAwait(false);
+                    var completion = (current, result, turn.RestartForBypass);
+                    await CompleteAsync(completion, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
                 catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
@@ -150,7 +159,7 @@ namespace Parley.Core.Claude
 
                     throw new OperationCanceledException(cancellationToken);
                 }
-                catch (AgentBackendException error) when (route is not null && KeepsProcess(error))
+                catch (AgentBackendException error) when (route is not null && turn?.RestartForBypass != true && KeepsProcess(error))
                 {
                     _conversation?.CloseRoute(route);
                     throw;
@@ -176,15 +185,17 @@ namespace Parley.Core.Claude
             try
             {
                 var result = await turn.ReadAsync(token).ConfigureAwait(false);
+                _mode = turn.Mode;
                 conversation.CloseRoute(route);
-                await CompleteAsync(conversation, result, sink, token).ConfigureAwait(false);
+                var completion = (conversation, result, turn.RestartForBypass);
+                await CompleteAsync(completion, sink, token).ConfigureAwait(false);
             }
             catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 await StopTurnAsync((turn, route), sink).ConfigureAwait(false);
                 throw new OperationCanceledException(token);
             }
-            catch (AgentBackendException error) when (KeepsProcess(error))
+            catch (AgentBackendException error) when (!turn.RestartForBypass && KeepsProcess(error))
             {
                 conversation.CloseRoute(route);
                 throw;
@@ -196,14 +207,32 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task CompleteAsync(ClaudeConversation conversation, JObject result, IAgentSink sink, CancellationToken token)
+        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart) completion,
+            IAgentSink sink, CancellationToken token)
         {
+            var result = completion.Result;
             _sessionId = (string?)result["session_id"] ?? _sessionId;
+            if (completion.Restart)
+            {
+                await StopAsync().ConfigureAwait(false);
+                if (ReferenceEquals(result, ClaudeTurnBoundary.Synthetic))
+                {
+                    throw new AgentBackendException("claude_turn_failed", "Claude did not confirm the end of the planning turn.");
+                }
+            }
+
             ThrowIfFailed(result);
+            if (completion.Restart)
+            {
+                var notice = new BackendNotice(PlanRestartNotice, string.Empty);
+                await sink.PublishAsync(notice, token).ConfigureAwait(false);
+                return;
+            }
+
             if (_options.ReportContextUsage)
             {
                 var details = new JObject { ["subtype"] = "get_context_usage", ["detail"] = "summary" };
-                var utilization = await ReadTelemetryAsync(conversation, details, token).ConfigureAwait(false);
+                var utilization = await ReadTelemetryAsync(completion.Conversation, details, token).ConfigureAwait(false);
                 if (utilization?["totalTokens"] is JValue { Value: long used } &&
                     utilization["maxTokens"] is JValue { Value: long window } && used >= 0 && window > 0)
                 {
@@ -213,10 +242,6 @@ namespace Parley.Core.Claude
             }
         }
 
-        /// <summary>
-        /// Stops the CLI's current turn without ending the process: background tasks survive. The process is only
-        /// stopped when the user forces it or the CLI does not close the turn in time.
-        /// </summary>
         private async Task StopTurnAsync((ClaudeTurn? Turn, ClaudeRoute? Route) stop, IAgentSink sink)
         {
             var conversation = _conversation;
@@ -241,7 +266,6 @@ namespace Parley.Core.Claude
             await StopAsync().ConfigureAwait(false);
         }
 
-        /// <summary>Returns true when the running process can take this turn, switching its permission mode if needed.</summary>
         private async Task<bool> PrepareAsync(
             TurnRequest request, (Launch Launch, string Mode, int Attempt) plan, SdkMcpBridge.Binding bridge, CancellationToken token)
         {
@@ -285,12 +309,32 @@ namespace Parley.Core.Claude
             var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, null);
             await using var conversation = await StartDetachedAsync(request, bridge, cancellationToken).ConfigureAwait(false);
             var response = await InitializeAsync(conversation, cancellationToken).ConfigureAwait(false);
+            var version = (string?)response?["claude_code_version"];
+            var workflowsDisabled = Environment.GetEnvironmentVariable("CLAUDE_CODE_DISABLE_WORKFLOWS");
+            var hasToggle = Version.TryParse(version, out var cli) && cli >= UltracodeToggleVersion &&
+                workflowsDisabled != "1" && !string.Equals(workflowsDisabled, "true", StringComparison.OrdinalIgnoreCase);
             var models = (response?["models"] as JArray)?.OfType<JObject>()
                 .Where(model => !string.IsNullOrWhiteSpace((string?)model["value"]))
                 .Select(model =>
                 {
                     var id = (string)model["value"]!;
-                    return new BackendModel(id, (string?)model["displayName"] ?? id, (string?)model["description"]);
+                    var entry = new BackendModel(id, (string?)model["displayName"] ?? id, (string?)model["description"]);
+                    if ((bool?)model["supportsEffort"] == false)
+                    {
+                        return entry with { ReasoningEfforts = Array.Empty<string>() };
+                    }
+
+                    if (model["supportedEffortLevels"] is not JArray levels)
+                    {
+                        return entry;
+                    }
+
+                    var supported = levels.Values<string>().OfType<string>().Where(level => level != "ultracode").Distinct().ToArray();
+                    return entry with
+                    {
+                        ReasoningEfforts = supported,
+                        SupportsUltracode = hasToggle && supported.Contains("xhigh")
+                    };
                 }).ToArray() ?? Array.Empty<BackendModel>();
             var efforts = new[] { "low", "medium", "high", "xhigh", "max" };
             return new BackendModelCatalog(models, efforts);
@@ -361,7 +405,6 @@ namespace Parley.Core.Claude
                 environment[pair.Key] = pair.Value;
             }
 
-            // Marks where each CLI turn starts and ends, including turns it starts on its own.
             environment["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "1";
             request = request.WithEnvironment(environment);
             var running = turn.Mode == PermissionMode.FullAuto
@@ -389,6 +432,10 @@ namespace Parley.Core.Claude
 
 
             settings["disableAllHooks"] = true;
+            if (_options.Ultracode is { } ultracode)
+            {
+                settings["ultracode"] = ultracode;
+            }
             if (policy is null && _options.RequestApprovalForTools is { Count: > 0 } tools)
             {
                 var ask = new JArray();
