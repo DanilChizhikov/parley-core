@@ -12,6 +12,7 @@ namespace Parley.Core
         private readonly ISessionHost _host;
         private readonly CancellationTokenSource _turnLifetime;
         private ExceptionDispatchInfo? _failure;
+        private bool _promptPending;
 
         public SessionJournal(SessionBinding binding, ISessionHost host, CancellationTokenSource turnLifetime)
         {
@@ -28,10 +29,11 @@ namespace Parley.Core
                 throw new ArgumentException("The turn context does not match the stored session.", nameof(request));
             }
 
+            _promptPending = !request.Continuation && request.Input != null;
             var record = new SessionRecord("turn_started", started.TurnId)
             {
                 Prompt = request.Continuation ? string.Empty : request.Prompt,
-                Code = !request.Continuation && request.Input != null ? TurnInput.PendingNotice : null,
+                Code = _promptPending ? TurnInput.PendingNotice : null,
                 ImageCount = !request.Continuation && request.Images.Count > 0 ? request.Images.Count : null,
                 Mode = request.Mode.ToString()
             };
@@ -41,6 +43,22 @@ namespace Parley.Core
         public async ValueTask PublishAsync(SessionEvent message, ApprovalDecision? decision = null)
         {
             ThrowIfFailed();
+            if (_promptPending)
+            {
+                if (message is BackendEventReceived { Event: ReasoningDelta })
+                {
+                    var acceptance = new SessionRecord("notice", message.TurnId) { Code = TurnInput.AcceptedNotice, Text = string.Empty };
+                    await AppendAsync(acceptance).ConfigureAwait(false);
+                    _promptPending = false;
+                }
+                else if (message is ApprovalRequested or TurnFinished ||
+                    message is BackendEventReceived { Event: TextDelta or ToolStarted or
+                        BackendNotice { Code: TurnInput.AcceptedNotice or TurnInput.Notice } })
+                {
+                    _promptPending = false;
+                }
+            }
+
             if (message is TurnFinished { Status: TurnStatus.Failed or TurnStatus.RateLimited or TurnStatus.TimedOut } failed)
             {
                 var error = new SessionRecord("error", failed.TurnId) { Code = failed.ErrorCode ?? "backend_failure" };
