@@ -83,6 +83,52 @@ public sealed class SessionOwnershipTests
     }
 
     [TestMethod]
+    public async Task EffectAdmissionSerializesTakeoverAndRejectsStaleOrCancelledOwner()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var metadata = await CreateSessionAsync();
+        var locks = new AdmissionProbeLocks();
+        var other = new ProjectSessionStore(_store, locks);
+        await using var owner = await _project.AcquireAsync(metadata.Id, token);
+        Task<SessionAccess> takeover;
+        using (await owner.AcquireEffectAdmissionAsync(token, token))
+        {
+            takeover = other.TakeoverAsync(owner.ActiveLease!, token).AsTask();
+            await locks.Waiting.Task.WaitAsync(token);
+            Assert.IsFalse(takeover.IsCompleted);
+        }
+
+        await using var replacement = await takeover.WaitAsync(token);
+        Assert.IsTrue(replacement.IsWritable);
+        await Assert.ThrowsExactlyAsync<SessionOwnershipException>(
+            () => owner.AcquireEffectAdmissionAsync(token, token).AsTask());
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(
+            () => replacement.AcquireEffectAdmissionAsync(cancelled.Token, token).AsTask());
+        using var admission = await replacement.AcquireEffectAdmissionAsync(token, token);
+    }
+
+    private sealed class AdmissionProbeLocks : ISessionFileLocks
+    {
+        private readonly OperatingSystemSessionFileLocks _locks = new();
+
+        public TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IDisposable? TryAcquire(string path)
+        {
+            var gate = _locks.TryAcquire(path);
+            if (gate is null && Path.GetFileName(path) == "session.lock")
+            {
+                Waiting.TrySetResult();
+            }
+
+            return gate;
+        }
+    }
+
+    [TestMethod]
     public async Task ConcurrentAcquisitionsForDifferentSessionsHaveExactlyOneWinner()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));

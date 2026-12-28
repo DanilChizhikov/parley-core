@@ -90,6 +90,26 @@ namespace Parley.Core
             EnsureCurrentOwner(access, files);
         }
 
+        internal async ValueTask<IDisposable> AcquireEffectAdmissionAsync(
+            SessionAccess access, CancellationToken callerCancellationToken, CancellationToken cancellationToken)
+        {
+            access.ThrowIfReadOnly();
+            var files = LeaseFiles(access.Metadata);
+            var gate = await LockAsync(files.GatePath, cancellationToken, callerCancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureCurrentOwner(access, files);
+                callerCancellationToken.ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
+                return gate;
+            }
+            catch
+            {
+                gate.Dispose();
+                throw;
+            }
+        }
+
         internal async ValueTask<bool> AuthorizeDiagnosticAsync(
             SessionAccess access,
             (DiagnosticToolGrant Grant, ToolRegistry Registry, string Name, CancellationToken Caller) admission,
@@ -213,10 +233,12 @@ namespace Parley.Core
         private ValueTask<IDisposable> LockGateAsync(CancellationToken cancellationToken) =>
             LockAsync(_files.GatePath, cancellationToken);
 
-        private async ValueTask<IDisposable> LockAsync(string path, CancellationToken cancellationToken)
+        private async ValueTask<IDisposable> LockAsync(
+            string path, CancellationToken cancellationToken, CancellationToken callerCancellationToken = default)
         {
             while (true)
             {
+                callerCancellationToken.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
                 var gate = _locks.TryAcquire(path);
                 if (gate is not null)

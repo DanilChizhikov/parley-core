@@ -80,6 +80,21 @@ public sealed class ToolPolicyTests
     }
 
     [TestMethod]
+    public async Task BoundedInvocationCarriesTheOriginalDispatchToken()
+    {
+        await using var owner = await AcquireAsync();
+        using var caller = new CancellationTokenSource();
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Read);
+        var policy = Configure(owner, definition, runtime);
+        var call = new ToolCall("read", definition.Name, "{}");
+        var sink = new Sink();
+        var result = await policy.DispatchAsync(call, (PermissionMode.Plan, sink), caller.Token);
+        Assert.IsFalse(result.IsError);
+        Assert.AreEqual(caller.Token, runtime.Executions.Single().CallerCancellationToken);
+    }
+
+    [TestMethod]
     public async Task DiagnosticGrantRevokedDuringApprovalCannotExecute()
     {
         await using var owner = await AcquireAsync();

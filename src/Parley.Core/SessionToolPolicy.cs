@@ -188,7 +188,7 @@ namespace Parley.Core
                 {
                     return await ExecuteAttemptAsync(execution, retry, cancellationToken).ConfigureAwait(false);
                 }
-                catch (TransientToolException) when (retry && !cancellationToken.IsCancellationRequested)
+                catch (TransientToolException) when (retry && !cancellationToken.IsCancellationRequested && !execution.Caller.IsCancellationRequested)
                 {
                     await TransientRetry.BackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
                 }
@@ -215,7 +215,10 @@ namespace Parley.Core
                 return Failure(execution.Original, "Invalid approved arguments or paths outside the working directory.");
             }
 
-            invocation = invocation with { ApprovalMessage = execution.Message, Mode = execution.Mode };
+            invocation = invocation with
+            {
+                ApprovalMessage = execution.Message, Mode = execution.Mode, CallerCancellationToken = execution.Caller
+            };
             if (execution.Tool.Effect == ToolEffect.Diagnostic)
             {
                 if (DiagnosticGrant is null || !await _access.AuthorizeDiagnosticAsync(
@@ -239,10 +242,11 @@ namespace Parley.Core
             try
             {
                 var result = await _executor.ExecuteAsync(invocation, cancellationToken).ConfigureAwait(false);
+                execution.Caller.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
                 return result with { CallId = execution.Original.Id };
             }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            catch (Exception error) when (!execution.Caller.IsCancellationRequested && !cancellationToken.IsCancellationRequested &&
                 (!retry || error is not TransientToolException))
             {
                 return Failure(execution.Original, "Tool execution failed.");
