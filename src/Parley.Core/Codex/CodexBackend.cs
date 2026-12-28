@@ -344,7 +344,7 @@ namespace Parley.Core.Codex
                 parameters["model"] = _options.Model;
             }
 
-            if (!governed && _options.DeveloperInstructions is { } instructions)
+            if (!governed && (_options.ThreadDeveloperInstructions ?? _options.DeveloperInstructions) is { } instructions)
             {
                 parameters["developerInstructions"] = instructions;
             }
