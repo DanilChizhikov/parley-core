@@ -107,6 +107,59 @@ public sealed class ToolPolicyTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DiagnosticCannotStartIfFinalGrantCheckOutlivesCancellationOrLease(bool takeover)
+    {
+        await using var owner = await AcquireAsync();
+        using var caller = new CancellationTokenSource();
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Diagnostic);
+        var tools = new ToolRegistry(new Provider(definition));
+        var checks = 0;
+        var policy = new SessionToolPolicy(owner, tools, runtime)
+        {
+            DiagnosticGrant = _ =>
+            {
+                if (Interlocked.Increment(ref checks) == 3)
+                {
+                    entered.TrySetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(10)))
+                        throw new TimeoutException();
+                }
+                return true;
+            }
+        };
+        var sink = new Sink();
+        var call = new ToolCall("diagnostic", definition.Name, "{}");
+        var dispatch = Task.Run(async () => await policy.DispatchAsync(call, (PermissionMode.Plan, sink), caller.Token));
+        SessionAccess? replacement = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (takeover)
+                replacement = await _project.TakeoverAsync(owner.ActiveLease!, Token);
+            else
+                caller.Cancel();
+            release.Set();
+            if (takeover)
+                await Assert.ThrowsExactlyAsync<SessionOwnershipException>(() => dispatch);
+            else
+                await Assert.ThrowsAsync<OperationCanceledException>(() => dispatch);
+            Assert.IsEmpty(runtime.Executions);
+            Assert.AreEqual(1, sink.Approvals);
+        }
+        finally
+        {
+            release.Set();
+            if (replacement is not null)
+                await replacement.DisposeAsync();
+        }
+    }
+
+    [TestMethod]
     public async Task DiagnosticApprovalCannotReplaceArgumentsWithAnUnsafePath()
     {
         await using var owner = await AcquireAsync();
@@ -169,6 +222,8 @@ public sealed class ToolPolicyTests
         };
         CollectionAssert.AreEqual(new[] { "read", "question", "diagnostic" },
             policy.AdvertisedTools(PermissionMode.Plan).Select(tool => tool.Name).ToArray());
+        CollectionAssert.AreEqual(new[] { "read", "question", "diagnostic", "edit", "process", "opaque", "unity" },
+            policy.ThreadTools().Select(tool => tool.Name).ToArray());
 
         var sink = new Sink();
         var call = new ToolCall("forged", "other", "{}");

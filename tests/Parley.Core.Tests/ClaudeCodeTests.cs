@@ -542,10 +542,35 @@ public sealed class ClaudeCodeTests
 
         var allowed = effect == ToolEffect.Diagnostic && granted;
         Assert.AreEqual(TurnStatus.Completed, result.Status);
-        Assert.AreEqual(allowed ? 1 : 0, runner.Process.Catalog!.Count);
+        Assert.AreEqual(effect != ToolEffect.Diagnostic || granted ? 1 : 0, runner.Process.Catalog!.Count);
         Assert.AreEqual(allowed ? 1 : 0, host.Events.OfType<ApprovalRequested>().Count());
         Assert.AreEqual(!(allowed && approved), runner.Process.McpWasError);
         Assert.AreEqual("deny", runner.Process.Permission);
+    }
+
+    [TestMethod]
+    public async Task NativeClaudePlanCatalogKeepsEditThroughApprovedModeTransition()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        runner.Process.InspectCatalog = true;
+        runner.Process.ApprovePlanThenTool = true;
+        var decision = new ApprovalDecision(true) { ApprovedMode = PermissionMode.AcceptEdits };
+        var host = new ReplayHost { Decision = decision };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Edit, PermissionMode.Plan);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        Assert.AreEqual("test", (string?)runner.Process.Catalog![0]!["name"]);
+        Assert.AreEqual("allow", runner.Process.PlanPermission);
+        Assert.AreEqual(false, runner.Process.McpWasError);
+        Assert.AreEqual(1, host.Events.OfType<ApprovalRequested>().Count());
     }
 
     [TestMethod]
@@ -936,6 +961,10 @@ public sealed class ClaudeCodeTests
 
         public bool InspectCatalog { get; set; }
 
+        public bool ApprovePlanThenTool { get; set; }
+
+        public string? PlanPermission { get; private set; }
+
         public JArray? Catalog { get; private set; }
 
         public bool? McpWasError { get; private set; }
@@ -1045,14 +1074,35 @@ public sealed class ClaudeCodeTests
             else if ((string?)command["response"]?["request_id"] == "catalog")
             {
                 Catalog = (JArray?)command["response"]?["response"]?["mcp_response"]?["result"]?["tools"];
+                if (ApprovePlanThenTool)
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"plan-review","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"plan","input":{"plan":"Inspect then edit."}}}
+                        """);
+                }
+                else
+                {
+                    SendToolCall();
+                }
+            }
+            else if ((string?)command["response"]?["request_id"] == "plan-review")
+            {
+                PlanPermission = (string?)command["response"]?["response"]?["behavior"];
                 SendToolCall();
             }
             else if ((string?)command["response"]?["request_id"] == "mcp")
             {
                 McpWasError = (bool?)command["response"]?["response"]?["mcp_response"]?["result"]?["isError"];
-                _output.Send("""
-                    {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
-                    """);
+                if (ApprovePlanThenTool)
+                {
+                    _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
+                }
+                else
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
+                        """);
+                }
             }
             else if ((string?)command["response"]?["request_id"] == "policy")
             {

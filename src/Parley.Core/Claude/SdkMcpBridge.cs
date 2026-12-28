@@ -91,7 +91,7 @@ namespace Parley.Core.Claude
             var tools = new JArray();
             if (binding.Policy is { } policy)
             {
-                var governed = policy.AdvertisedTools(mode);
+                var governed = binding.StableCatalog ? policy.ThreadTools() : policy.AdvertisedTools(mode);
                 for (var i = 0; i < governed.Count; i++)
                 {
                     var tool = governed[i];
@@ -103,7 +103,7 @@ namespace Parley.Core.Claude
                 return tools;
             }
 
-            if (mode == PermissionMode.Plan)
+            if (mode == PermissionMode.Plan && !binding.StableCatalog)
             {
                 return tools;
             }
@@ -206,6 +206,8 @@ namespace Parley.Core.Claude
 
         internal sealed record Binding(IClaudeToolBridge? Host, SessionToolPolicy? Policy, PermissionMode Mode = PermissionMode.Manual)
         {
+            internal bool StableCatalog { get; init; }
+
             internal bool IsConfigured => Policy is null ? Host is not null : Policy.Registry.Tools.Count > 0;
         }
 

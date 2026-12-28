@@ -97,6 +97,22 @@ namespace Parley.Core
             return available.AsReadOnly();
         }
 
+        public IReadOnlyList<ToolDefinition> ThreadTools()
+        {
+            var definitions = Registry.Tools;
+            var available = new List<ToolDefinition>(definitions.Count);
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                var tool = definitions[i];
+                if (tool.Effect != ToolEffect.Diagnostic || IsAllowed(tool, PermissionMode.Manual))
+                {
+                    available.Add(tool);
+                }
+            }
+
+            return available.AsReadOnly();
+        }
+
         public async ValueTask<ToolCompleted> DispatchAsync(
             ToolCall call, (PermissionMode Mode, IAgentSink Sink) turn, CancellationToken cancellationToken)
         {
@@ -141,7 +157,7 @@ namespace Parley.Core
                 approved = call with { ArgumentsJson = decision.UpdatedArgumentsJson ?? call.ArgumentsJson };
             }
 
-            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage, turn.Mode);
+            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage, turn.Mode, Caller: cancellationToken);
             var deadline = (turn.Sink as TurnSink)?.ToolDeadline ?? Timeout.InfiniteTimeSpan;
             if (deadline == Timeout.InfiniteTimeSpan)
             {
@@ -161,7 +177,7 @@ namespace Parley.Core
         }
 
         private async ValueTask<ToolCompleted> ExecuteAsync(
-            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode, CancellationToken Caller) execution,
             CancellationToken cancellationToken)
         {
             for (var attempt = 0; ; attempt++)
@@ -180,7 +196,7 @@ namespace Parley.Core
         }
 
         private async ValueTask<ToolCompleted> ExecuteAttemptAsync(
-            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode, CancellationToken Caller) execution,
             bool retry, CancellationToken cancellationToken)
         {
             if (!IsAllowed(execution.Tool, execution.Mode))
@@ -207,6 +223,14 @@ namespace Parley.Core
                 return Failure(execution.Original, "The session policy denied this tool call.");
             }
 
+            execution.Caller.ThrowIfCancellationRequested();
+            if (execution.Tool.Effect == ToolEffect.Diagnostic)
+            {
+                await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            execution.Caller.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var result = await _executor.ExecuteAsync(invocation, cancellationToken).ConfigureAwait(false);
