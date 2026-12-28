@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Parley.Core
 {
@@ -8,5 +9,7 @@ namespace Parley.Core
         public PermissionMode Mode { get; internal init; }
 
         public string? ApprovalMessage { get; init; }
+
+        public CancellationToken CallerCancellationToken { get; internal init; }
     }
 }

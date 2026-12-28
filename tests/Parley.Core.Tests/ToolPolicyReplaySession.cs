@@ -62,7 +62,7 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
         }
     }
 
-    internal TurnRequest Turn(string tool, ToolEffect effect, PermissionMode mode)
+    internal TurnRequest Turn(string tool, ToolEffect effect, PermissionMode mode, bool diagnosticGranted = false)
     {
         var definition = new ToolDefinition(tool, "Replay a bounded tool.", """{"type":"object"}""")
         {
@@ -71,7 +71,8 @@ internal sealed class ToolPolicyReplaySession : IAsyncDisposable
         };
         var runtime = new Runtime(definition);
         var registry = new ToolRegistry(runtime);
-        var policy = new SessionToolPolicy(Owner, registry, runtime);
+        var policy = new SessionToolPolicy(Owner, registry, runtime) { DiagnosticGrant = diagnosticGranted && effect == ToolEffect.Diagnostic
+            ? new DiagnosticToolGrant(Owner, registry, tool) : null };
         var context = Owner.Metadata.CreateContext();
         return new TurnRequest("Replay", context, mode) { ToolPolicy = policy };
     }

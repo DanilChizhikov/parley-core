@@ -14,10 +14,12 @@ namespace Parley.Core.OpenAi
         private readonly Dictionary<string, OpenAiToolDescriptor> _byName = new(StringComparer.Ordinal);
         private readonly JArray _definitions = new();
 
-        public OpenAiTools(IOpenAiToolExecutor? executor, SessionToolPolicy? policy)
+        public OpenAiTools(IOpenAiToolExecutor? executor, SessionToolPolicy? policy, PermissionMode mode)
         {
             _executor = executor;
-            var tools = policy is null ? executor?.Tools : Describe(policy.Registry);
+            var tools = policy is null
+                ? mode == PermissionMode.Plan ? null : executor?.Tools
+                : Describe(policy.AdvertisedTools(mode));
             if (tools is null)
             {
                 return;
@@ -78,14 +80,14 @@ namespace Parley.Core.OpenAi
             cancellationToken.ThrowIfCancellationRequested();
             var started = new ToolStarted(call);
             await context.Sink.PublishAsync(started, cancellationToken).ConfigureAwait(false);
-            if (_executor is null || !_byName.ContainsKey(call.Name))
-            {
-                return new ToolCompleted(call.Id, "Unknown tool.", true);
-            }
-
             if (context.Request.Mode == PermissionMode.Plan)
             {
                 return new ToolCompleted(call.Id, "Tool execution is disabled in Plan mode.", true);
+            }
+
+            if (_executor is null || !_byName.ContainsKey(call.Name))
+            {
+                return new ToolCompleted(call.Id, "Unknown tool.", true);
             }
 
             var original = string.IsNullOrWhiteSpace(call.ArgumentsJson) ? "{}" : call.ArgumentsJson;
@@ -134,9 +136,8 @@ namespace Parley.Core.OpenAi
             }
         }
 
-        private static IReadOnlyList<OpenAiToolDescriptor> Describe(ToolRegistry registry)
+        private static IReadOnlyList<OpenAiToolDescriptor> Describe(IReadOnlyList<ToolDefinition> tools)
         {
-            var tools = registry.Tools;
             var descriptors = new OpenAiToolDescriptor[tools.Count];
             for (var i = 0; i < tools.Count; i++)
             {

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.1] - 2026-12-28
+
+### Added
+
+- Hosts can register narrowly typed diagnostics through `ToolEffect.Diagnostic` and an explicit `DiagnosticToolGrant` for the owning session and registry. Plan mode requires both the host grant and approval for each diagnostic call; diagnostics are disabled without a grant. Arbitrary commands, ordinary MCP tools and source, scene or Git edits are not authorized by this capability.
+- Trusted host executors can use `BoundedToolInvocation.CallerCancellationToken` and `SessionAccess.AcquireEffectAdmissionAsync` to check the original cancellation token and serialize the shortest synchronous effect admission with session takeover and persistence.
+
+### Fixed
+
+- Native Codex hosts can supply `CodexOptions.ThreadDeveloperInstructions` separately from collaboration-mode instructions, preserving the built-in Plan and Default presets when `DeveloperInstructions` is unset. Existing hosts retain the previous developer-instruction behavior.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

@@ -86,7 +86,7 @@ namespace Parley.Core.OpenAi
                     return;
                 }
 
-                var tools = new OpenAiTools(_executor, request.ToolPolicy);
+                var tools = new OpenAiTools(_executor, request.ToolPolicy, request.Mode);
                 var turn = (Request: request, Sink: sink, Tools: tools, Secret: secret);
                 await RunRoundsAsync(turn, cancellationToken).ConfigureAwait(false);
             }

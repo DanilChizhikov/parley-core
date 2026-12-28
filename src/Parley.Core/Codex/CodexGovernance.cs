@@ -29,7 +29,7 @@ namespace Parley.Core.Codex
             _access = policy.Access;
             _paths = policy.Paths;
             Home = home;
-            var tools = policy.Registry.Tools.OrderBy(tool => tool.Name, StringComparer.Ordinal).ToArray();
+            var tools = policy.ThreadTools().OrderBy(tool => tool.Name, StringComparer.Ordinal).ToArray();
             var catalog = new JArray();
             DynamicTools = new JArray();
             for (var i = 0; i < tools.Length; i++)

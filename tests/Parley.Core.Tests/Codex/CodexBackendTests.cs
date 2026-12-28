@@ -495,6 +495,149 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    [DataRow(ToolEffect.Diagnostic, true, true)]
+    [DataRow(ToolEffect.Diagnostic, true, false)]
+    [DataRow(ToolEffect.Diagnostic, false, true)]
+    [DataRow(ToolEffect.Opaque, true, true)]
+    public async Task NativePlanDiagnosticCatalogAndExecutionRespectGrantAndApproval(ToolEffect effect, bool granted, bool approved)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var options = new CodexOptions { UseNativeToolPolicy = true, NativeHome = stored.CodexHome };
+        var host = new TurnHost { DiagnosticDecision = new ApprovalDecision(approved) };
+        var backend = new CodexBackend(process, options);
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", effect, PermissionMode.Plan, granted);
+        var lines = CodexReplay.Load("turn");
+
+        var running = session.RunTurnAsync(request, token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send(lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(lines[1]);
+        var thread = await ExpectMethodAsync(process, "thread/start", token);
+        var allowed = effect == ToolEffect.Diagnostic && granted;
+        Assert.AreEqual(effect != ToolEffect.Diagnostic || granted ? 1 : 0, thread["params"]!["dynamicTools"]!.AsArray().Count);
+        process.Send(lines[2]);
+        var turn = await ExpectMethodAsync(process, "turn/start", token);
+        Assert.AreEqual("readOnly", turn["params"]!["sandboxPolicy"]!["type"]!.GetValue<string>());
+        Assert.AreEqual("never", turn["params"]!["approvalPolicy"]!.GetValue<string>());
+        process.Send(lines[6]);
+        process.Send("""
+            {"id":99,"method":"item/tool/call","params":{"threadId":"thread-example","turnId":"turn-example","callId":"test","tool":"test","arguments":{}}}
+            """);
+        var response = await process.ReceiveAsync(token);
+        Assert.AreEqual(allowed && approved, response["result"]!["success"]!.GetValue<bool>());
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        Assert.AreEqual(allowed ? 1 : 0, host.Events.OfType<ApprovalRequested>().Count());
+    }
+
+    [TestMethod]
+    [DataRow(PermissionMode.Manual)]
+    [DataRow(PermissionMode.AcceptEdits)]
+    public async Task NativePlanThreadRetainsEditDeclarationForApprovedFollowUp(PermissionMode approvedMode)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var options = new CodexOptions { UseNativeToolPolicy = true, NativeHome = stored.CodexHome };
+        var host = new TurnHost { DiagnosticDecision = new ApprovalDecision(true) };
+        var lines = CodexReplay.Load("turn");
+
+        var first = new CodexReplay();
+        await using (var session = new AgentSession(new CodexBackend(first, options), host, stored.Owner.CreateBinding()))
+        {
+            var plan = stored.Turn("test", ToolEffect.Edit, PermissionMode.Plan);
+            var running = session.RunTurnAsync(plan, token);
+            await ExpectMethodAsync(first, "initialize", token);
+            first.Send(lines[0]);
+            await ExpectMethodAsync(first, "initialized", token);
+            await ExpectMethodAsync(first, "account/read", token);
+            first.Send(lines[1]);
+            var thread = await ExpectMethodAsync(first, "thread/start", token);
+            Assert.AreEqual("test", thread["params"]!["dynamicTools"]![0]!["name"]!.GetValue<string>());
+            first.Send(lines[2]);
+            await ExpectMethodAsync(first, "turn/start", token);
+            first.Send(lines[6]);
+            first.Send("""
+                {"id":99,"method":"item/tool/call","params":{"threadId":"thread-example","turnId":"turn-example","callId":"plan","tool":"test","arguments":{}}}
+                """);
+            var denial = await first.ReceiveAsync(token);
+            Assert.IsFalse(denial["result"]!["success"]!.GetValue<bool>());
+            first.Send(lines[15]);
+            Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        }
+
+        await stored.ReopenAsync();
+        var second = new CodexReplay();
+        await using var resumed = new AgentSession(new CodexBackend(second, options), host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Edit, approvedMode);
+        request = request with { Session = request.Session with { BackendSessionId = "thread-example" } };
+        var continuing = resumed.RunTurnAsync(request, token);
+        await ExpectMethodAsync(second, "initialize", token);
+        second.Send(lines[0]);
+        await ExpectMethodAsync(second, "initialized", token);
+        await ExpectMethodAsync(second, "account/read", token);
+        second.Send(lines[1]);
+        var resume = await ExpectMethodAsync(second, "thread/resume", token);
+        Assert.IsNull(resume["params"]!["dynamicTools"]);
+        second.Send(lines[2]);
+        await ExpectMethodAsync(second, "turn/start", token);
+        second.Send(lines[6]);
+        second.Send("""
+            {"id":99,"method":"item/tool/call","params":{"threadId":"thread-example","turnId":"turn-example","callId":"approved","tool":"test","arguments":{}}}
+            """);
+        var granted = await second.ReceiveAsync(token);
+        Assert.IsTrue(granted["result"]!["success"]!.GetValue<bool>());
+        second.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await continuing.WaitAsync(token)).Status);
+        Assert.AreEqual(approvedMode == PermissionMode.Manual ? 1 : 0, host.Events.OfType<ApprovalRequested>().Count());
+    }
+
+    [TestMethod]
+    public async Task NativePlanResumeRefusesPreviouslyAdvertisedDiagnosticAfterGrantRevocation()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var options = new CodexOptions { UseNativeToolPolicy = true, NativeHome = stored.CodexHome };
+        var host = new TurnHost();
+        var backend = new CodexBackend(process, options);
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Diagnostic, PermissionMode.Plan, true);
+        Assert.HasCount(1, request.ToolPolicy!.AdvertisedTools(PermissionMode.Plan));
+        request.ToolPolicy.DiagnosticGrant!.Revoke();
+        Assert.IsEmpty(request.ToolPolicy.AdvertisedTools(PermissionMode.Plan));
+        request = request with { Session = request.Session with { BackendSessionId = "thread-example" } };
+        var lines = CodexReplay.Load("turn");
+
+        var running = session.RunTurnAsync(request, token);
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send(lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(lines[1]);
+        var thread = await ExpectMethodAsync(process, "thread/resume", token);
+        Assert.IsNull(thread["params"]!["dynamicTools"]);
+        process.Send(lines[2]);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[6]);
+        process.Send("""
+            {"id":99,"method":"item/tool/call","params":{"threadId":"thread-example","turnId":"turn-example","callId":"stale","tool":"test","arguments":{}}}
+            """);
+        var response = await process.ReceiveAsync(token);
+        Assert.IsFalse(response["result"]!["success"]!.GetValue<bool>());
+        process.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        Assert.IsFalse(host.Events.OfType<ApprovalRequested>().Any());
+    }
+
+    [TestMethod]
     public async Task NativeForkStartsTheTurnOnTheNewThread()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -887,6 +1030,7 @@ public sealed class CodexBackendTests
         public TaskCompletionSource TextReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<ApprovalDecision> Approval { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool HoldFirstApproval { get; init; }
+        public ApprovalDecision? DiagnosticDecision { get; init; }
 
         public ValueTask PublishAsync(SessionEvent message)
         {
@@ -906,7 +1050,7 @@ public sealed class CodexBackendTests
                 return new ValueTask<ApprovalDecision>(Approval.Task);
             }
 
-            var decision = new ApprovalDecision(true, "{\"answers\":{\"color\":[\"Blue\"]}}");
+            var decision = DiagnosticDecision ?? new ApprovalDecision(true, "{\"answers\":{\"color\":[\"Blue\"]}}");
             return ValueTask.FromResult(decision);
         }
     }

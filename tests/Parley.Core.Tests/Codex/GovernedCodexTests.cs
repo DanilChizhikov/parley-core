@@ -105,6 +105,44 @@ public sealed class GovernedCodexTests
     }
 
     [TestMethod]
+    public async Task ExistingFullCatalogCanResumePlanThenManualWithoutLosingEditTool()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = timeout.Token;
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex");
+        var host = new Host { ApproveManual = true };
+        var options = new CodexOptions();
+        PermissionMode[] modes = [PermissionMode.FullAuto, PermissionMode.Plan, PermissionMode.Manual];
+        for (var i = 0; i < modes.Length; i++)
+        {
+            if (i != 0)
+                await stored.ReopenAsync();
+            var process = new CodexReplay();
+            var replay = new GovernedCodexReplay(process, stored);
+            await using var session = new AgentSession(new CodexBackend(replay, options), host, stored.Owner.CreateBinding());
+            var request = stored.Turn("test", ToolEffect.Edit, modes[i]);
+            var running = session.RunTurnAsync(request, token);
+            var setup = await replay.OpenAsync(i != 0, token);
+            var declarations = setup["params"]!["dynamicTools"];
+            if (i == 0)
+                Assert.AreEqual("test", declarations![0]!["name"]!.GetValue<string>());
+            else
+                Assert.IsNull(declarations);
+            await replay.ExpectAsync("turn/start", token);
+            if (i == 0)
+                await replay.PersistRolloutAsync(declarations!);
+            process.Send(replay.Line(3));
+            process.Send(replay.Line(4));
+            process.Send(replay.Line(5));
+            var response = await process.ReceiveAsync(token);
+            Assert.AreEqual(modes[i] != PermissionMode.Plan, response["result"]!["success"]!.GetValue<bool>());
+            process.Send(replay.Line(6));
+            Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        }
+        Assert.AreEqual(2, host.Executions);
+    }
+
+    [TestMethod]
     [DataRow("unverified-version")]
     [DataRow("missing-snapshot")]
     public async Task GovernedStartRejectsUnverifiableState(string scenario)
@@ -174,6 +212,7 @@ public sealed class GovernedCodexTests
     private sealed class Host : ISessionHost
     {
         public bool SnapshotSeen { get; set; }
+        public bool ApproveManual { get; init; }
         public int Executions { get; private set; }
 
         public ValueTask PublishAsync(SessionEvent message)
@@ -187,6 +226,7 @@ public sealed class GovernedCodexTests
         }
 
         public ValueTask<ApprovalDecision> RequestApprovalAsync(ApprovalRequest request, CancellationToken cancellationToken) =>
-            throw new AssertFailedException("An edit in FullAuto must not request approval.");
+            ApproveManual ? ValueTask.FromResult(new ApprovalDecision(true)) :
+                throw new AssertFailedException("An edit in FullAuto must not request approval.");
     }
 }
