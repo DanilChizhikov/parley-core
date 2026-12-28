@@ -31,7 +31,7 @@ namespace Parley.Core.Claude
         }
 
         internal static string Fingerprint(Binding binding) =>
-            binding.IsConfigured ? ClaudeWire.Serialize(DescribeTools(binding)) : string.Empty;
+            binding.IsConfigured ? ClaudeWire.Serialize(DescribeTools(binding, binding.Mode)) : string.Empty;
 
         internal static async Task<JObject?> InitializeAsync(JObject envelope, Binding binding, CancellationToken token)
         {
@@ -41,7 +41,7 @@ namespace Parley.Core.Claude
                 return null;
             }
 
-            var bridge = new SdkMcpBridge(binding, null, PermissionMode.Plan);
+            var bridge = new SdkMcpBridge(binding, null, binding.Mode);
             var result = await bridge.HandleAsync(request, token).ConfigureAwait(false);
             return ClaudeWire.Reply(id, result);
         }
@@ -72,7 +72,7 @@ namespace Parley.Core.Claude
                     response["result"] = new JObject();
                     break;
                 case "tools/list":
-                    var tools = DescribeTools(_binding);
+                    var tools = DescribeTools(_binding, Mode);
                     response["result"] = new JObject { ["tools"] = tools };
                     break;
                 case "tools/call" when raw is not null && raw["params"] is JObject parameters && _sink is not null:
@@ -86,12 +86,12 @@ namespace Parley.Core.Claude
             return new JObject { ["mcp_response"] = response };
         }
 
-        private static JArray DescribeTools(Binding binding)
+        private static JArray DescribeTools(Binding binding, PermissionMode mode)
         {
             var tools = new JArray();
             if (binding.Policy is { } policy)
             {
-                var governed = policy.Registry.Tools;
+                var governed = policy.AdvertisedTools(mode);
                 for (var i = 0; i < governed.Count; i++)
                 {
                     var tool = governed[i];
@@ -100,6 +100,11 @@ namespace Parley.Core.Claude
                     tools.Add(definition);
                 }
 
+                return tools;
+            }
+
+            if (mode == PermissionMode.Plan)
+            {
                 return tools;
             }
 
@@ -199,7 +204,7 @@ namespace Parley.Core.Claude
             return false;
         }
 
-        internal sealed record Binding(IClaudeToolBridge? Host, SessionToolPolicy? Policy)
+        internal sealed record Binding(IClaudeToolBridge? Host, SessionToolPolicy? Policy, PermissionMode Mode = PermissionMode.Manual)
         {
             internal bool IsConfigured => Policy is null ? Host is not null : Policy.Registry.Tools.Count > 0;
         }

@@ -58,6 +58,125 @@ public sealed class ToolPolicyTests
     }
 
     [TestMethod]
+    [DataRow(false, true, false, 0)]
+    [DataRow(true, false, false, 1)]
+    [DataRow(true, true, true, 1)]
+    public async Task PlanDiagnosticsRequireHostGrantAndApproval(bool granted, bool approved, bool executed, int approvals)
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Diagnostic);
+        var tools = new ToolRegistry(new Provider(definition));
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = granted ? _ => true : null };
+        var sink = new Sink { Decide = () => new ApprovalDecision(approved) };
+        var call = new ToolCall("diagnostic", definition.Name, "{}");
+
+        Assert.AreEqual(granted ? 1 : 0, policy.AdvertisedTools(PermissionMode.Plan).Count);
+        var result = await policy.DispatchAsync(call, (PermissionMode.Plan, sink), Token);
+
+        Assert.AreEqual(!executed, result.IsError);
+        Assert.AreEqual(executed ? 1 : 0, runtime.Executions.Count);
+        Assert.AreEqual(approvals, sink.Approvals);
+    }
+
+    [TestMethod]
+    public async Task DiagnosticGrantRevokedDuringApprovalCannotExecute()
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Diagnostic);
+        var tools = new ToolRegistry(new Provider(definition));
+        var granted = true;
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = _ => granted };
+        var sink = new Sink
+        {
+            Decide = () =>
+            {
+                granted = false;
+                return new ApprovalDecision(true);
+            }
+        };
+        var call = new ToolCall("diagnostic", definition.Name, "{}");
+
+        Assert.HasCount(1, policy.AdvertisedTools(PermissionMode.Plan));
+        var result = await policy.DispatchAsync(call, (PermissionMode.Plan, sink), Token);
+        Assert.IsTrue(result.IsError);
+        Assert.AreEqual(1, sink.Approvals);
+        Assert.IsEmpty(runtime.Executions);
+        Assert.IsEmpty(policy.AdvertisedTools(PermissionMode.Plan));
+    }
+
+    [TestMethod]
+    public async Task DiagnosticApprovalCannotReplaceArgumentsWithAnUnsafePath()
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Diagnostic) with { PathArguments = ["path"] };
+        var tools = new ToolRegistry(new Provider(definition));
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = _ => true };
+        var sink = new Sink { Decide = () => new ApprovalDecision(true, """{"path":"../outside"}""") };
+        var call = new ToolCall("diagnostic", definition.Name, """{"path":"inside"}""");
+
+        var result = await policy.DispatchAsync(call, (PermissionMode.Plan, sink), Token);
+
+        Assert.IsTrue(result.IsError);
+        Assert.AreEqual(1, sink.Approvals);
+        Assert.IsEmpty(runtime.Executions);
+    }
+
+    [TestMethod]
+    [DataRow(PermissionMode.Manual)]
+    [DataRow(PermissionMode.AcceptEdits)]
+    [DataRow(PermissionMode.FullAuto)]
+    public async Task DiagnosticGrantIsRequiredOutsidePlanToo(PermissionMode mode)
+    {
+        await using var owner = await AcquireAsync(true);
+        var runtime = new Runtime { IsWorktree = true };
+        var definition = Define(ToolEffect.Diagnostic);
+        var policy = Configure(owner, definition, runtime);
+        var sink = new Sink();
+        var call = new ToolCall("diagnostic", definition.Name, "{}");
+
+        Assert.IsEmpty(policy.AdvertisedTools(mode));
+        var result = await policy.DispatchAsync(call, (mode, sink), Token);
+        Assert.IsTrue(result.IsError);
+        Assert.AreEqual(0, sink.Approvals);
+        Assert.IsEmpty(runtime.Executions);
+    }
+
+    [TestMethod]
+    public async Task PlanCatalogExcludesWriteProcessOpaqueAndUngrantableUnityTools()
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definitions = new[]
+        {
+            Define(ToolEffect.Read) with { Name = "read" },
+            Define(ToolEffect.UserInput) with { Name = "question" },
+            Define(ToolEffect.Diagnostic) with { Name = "diagnostic" },
+            Define(ToolEffect.Diagnostic) with { Name = "other" },
+            Define(ToolEffect.Edit) with { Name = "edit" },
+            Define(ToolEffect.Process) with { Name = "process" },
+            Define(ToolEffect.Opaque) with { Name = "opaque" },
+            Define(ToolEffect.Read) with { Name = "unity", RequiresUnityGrant = true },
+        };
+        var providers = definitions.Select(tool => new Provider(tool)).ToArray();
+        var tools = new ToolRegistry(providers);
+        var policy = new SessionToolPolicy(owner, tools, runtime)
+        {
+            UnityGranted = true,
+            DiagnosticGrant = tool => tool.Name == "diagnostic"
+        };
+        CollectionAssert.AreEqual(new[] { "read", "question", "diagnostic" },
+            policy.AdvertisedTools(PermissionMode.Plan).Select(tool => tool.Name).ToArray());
+
+        var sink = new Sink();
+        var call = new ToolCall("forged", "other", "{}");
+        Assert.IsTrue((await policy.DispatchAsync(call, (PermissionMode.Plan, sink), Token)).IsError);
+        Assert.AreEqual(0, sink.Approvals);
+    }
+
+    [TestMethod]
     [DataRow(PermissionMode.Manual, ToolEffect.Read, false, true, 0)]
     [DataRow(PermissionMode.Auto, ToolEffect.Edit, false, true, 1)]
     [DataRow(PermissionMode.DontAsk, ToolEffect.Read, false, true, 0)]

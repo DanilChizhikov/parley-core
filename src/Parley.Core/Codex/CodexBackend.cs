@@ -363,7 +363,7 @@ namespace Parley.Core.Codex
             }
             else if (_options.UseNativeToolPolicy)
             {
-                var tools = request.ToolPolicy!.Registry.Tools.Select(CodexGovernance.DeclareTool);
+                var tools = request.ToolPolicy!.AdvertisedTools(mode).Select(CodexGovernance.DeclareTool);
                 parameters["dynamicTools"] = new JArray(tools);
             }
 

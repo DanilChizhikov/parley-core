@@ -71,7 +71,7 @@ namespace Parley.Core.Claude
                 await policy.ValidateTurnAsync(request, cancellationToken).ConfigureAwait(false);
             }
 
-            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy, request.Mode);
             var toolPolicy = new ClaudeTurn.ToolPolicy(request.Mode, bridge, useNative);
             if (request.Continuation)
             {
@@ -416,7 +416,7 @@ namespace Parley.Core.Claude
         private List<string> BuildArguments((string Mode, string? SessionId) launch, JObject settings, TurnRequest turn)
         {
             var policy = turn.ToolPolicy;
-            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy);
+            var bridge = new SdkMcpBridge.Binding(_options.ToolBridge, policy, turn.Mode);
             var config = SdkMcpBridge.Configuration(bridge);
             var json = ClaudeWire.Serialize(config);
             var arguments = new List<string>

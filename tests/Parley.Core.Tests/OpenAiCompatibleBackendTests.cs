@@ -87,6 +87,32 @@ public sealed class OpenAiCompatibleBackendTests
     }
 
     [TestMethod]
+    [DataRow(false, true, true)]
+    [DataRow(false, true, false)]
+    [DataRow(false, false, true)]
+    [DataRow(true, true, true)]
+    [DataRow(true, true, false)]
+    [DataRow(true, false, true)]
+    public async Task PlanDiagnosticCatalogAndExecutionRespectGrantAndApproval(bool textTools, bool granted, bool approved)
+    {
+        var fixture = textTools ? "fallback.ndjson" : "native.sse";
+        var replay = await ReadReplayAsync(fixture);
+        using var handler = new ReplayHandler(replay, Reply);
+        using var client = new HttpClient(handler);
+        var options = Options() with { TextToolCalls = textTools };
+        await using var backend = new OpenAiCompatibleBackend(options, client);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("openai");
+        var request = stored.Turn("echo", ToolEffect.Diagnostic, PermissionMode.Plan, _ => granted);
+        var sink = new Sink { Decision = new ApprovalDecision(approved) };
+
+        await backend.RunTurnAsync(request, sink, CancellationToken.None);
+
+        Assert.AreEqual(granted, handler.Bodies[0].Contains("Replay a bounded tool.", StringComparison.Ordinal));
+        Assert.AreEqual(granted ? 1 : 0, sink.Approvals.Count);
+        Assert.AreEqual(!(granted && approved), sink.Events.OfType<ToolCompleted>().Single().IsError);
+    }
+
+    [TestMethod]
     public async Task TextReplaySeparatesReasoningAndReturnsDeniedToolResult()
     {
         var replay = await ReadReplayAsync("fallback.ndjson");

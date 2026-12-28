@@ -24,12 +24,12 @@ namespace Parley.Core.Codex
 
         public string? ThreadId => (string?)_saved?["threadId"];
 
-        private CodexGovernance(SessionToolPolicy policy, string home)
+        private CodexGovernance(SessionToolPolicy policy, string home, PermissionMode mode)
         {
             _access = policy.Access;
             _paths = policy.Paths;
             Home = home;
-            var tools = policy.Registry.Tools.OrderBy(tool => tool.Name, StringComparer.Ordinal).ToArray();
+            var tools = policy.AdvertisedTools(mode).OrderBy(tool => tool.Name, StringComparer.Ordinal).ToArray();
             var catalog = new JArray();
             DynamicTools = new JArray();
             for (var i = 0; i < tools.Length; i++)
@@ -99,7 +99,7 @@ namespace Parley.Core.Codex
                 throw Invalid();
             }
 
-            var governance = new CodexGovernance(policy, canonicalHome);
+            var governance = new CodexGovernance(policy, canonicalHome, request.Mode);
             await governance.LoadAsync(request.Session.BackendSessionId, token).ConfigureAwait(false);
             return governance;
         }
