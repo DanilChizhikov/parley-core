@@ -90,6 +90,20 @@ namespace Parley.Core
             EnsureCurrentOwner(access, files);
         }
 
+        internal async ValueTask<bool> AuthorizeDiagnosticAsync(
+            SessionAccess access,
+            (DiagnosticToolGrant Grant, ToolRegistry Registry, string Name, CancellationToken Caller) admission,
+            CancellationToken cancellationToken)
+        {
+            access.ThrowIfReadOnly();
+            var files = LeaseFiles(access.Metadata);
+            using var gate = await LockAsync(files.GatePath, cancellationToken).ConfigureAwait(false);
+            EnsureCurrentOwner(access, files);
+            admission.Caller.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
+            return admission.Grant.Allows(access, admission.Registry, admission.Name);
+        }
+
         internal async ValueTask AppendAsync(SessionAccess access, SessionRecord record, CancellationToken cancellationToken)
         {
             access.ThrowIfReadOnly();

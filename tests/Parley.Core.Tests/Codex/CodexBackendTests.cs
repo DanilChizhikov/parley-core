@@ -509,7 +509,7 @@ public sealed class CodexBackendTests
         var host = new TurnHost { DiagnosticDecision = new ApprovalDecision(approved) };
         var backend = new CodexBackend(process, options);
         await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
-        var request = stored.Turn("test", effect, PermissionMode.Plan, _ => granted);
+        var request = stored.Turn("test", effect, PermissionMode.Plan, granted);
         var lines = CodexReplay.Load("turn");
 
         var running = session.RunTurnAsync(request, token);
@@ -609,10 +609,9 @@ public sealed class CodexBackendTests
         var host = new TurnHost();
         var backend = new CodexBackend(process, options);
         await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
-        var granted = true;
-        var request = stored.Turn("test", ToolEffect.Diagnostic, PermissionMode.Plan, _ => granted);
+        var request = stored.Turn("test", ToolEffect.Diagnostic, PermissionMode.Plan, true);
         Assert.HasCount(1, request.ToolPolicy!.AdvertisedTools(PermissionMode.Plan));
-        granted = false;
+        request.ToolPolicy.DiagnosticGrant!.Revoke();
         Assert.IsEmpty(request.ToolPolicy.AdvertisedTools(PermissionMode.Plan));
         request = request with { Session = request.Session with { BackendSessionId = "thread-example" } };
         var lines = CodexReplay.Load("turn");

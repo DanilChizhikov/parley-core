@@ -102,7 +102,7 @@ public sealed class OpenAiCompatibleBackendTests
         var options = Options() with { TextToolCalls = textTools };
         await using var backend = new OpenAiCompatibleBackend(options, client);
         await using var stored = await ToolPolicyReplaySession.CreateAsync("openai");
-        var request = stored.Turn("echo", ToolEffect.Diagnostic, PermissionMode.Plan, _ => granted);
+        var request = stored.Turn("echo", ToolEffect.Diagnostic, PermissionMode.Plan, granted);
         var sink = new Sink { Decision = new ApprovalDecision(approved) };
 
         await backend.RunTurnAsync(request, sink, CancellationToken.None);

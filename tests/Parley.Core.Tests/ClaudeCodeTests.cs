@@ -536,7 +536,7 @@ public sealed class ClaudeCodeTests
         var backend = new ClaudeCodeBackend(runner, options);
         await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
         await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
-        var request = stored.Turn("test", effect, PermissionMode.Plan, _ => granted);
+        var request = stored.Turn("test", effect, PermissionMode.Plan, granted);
 
         var result = await session.RunTurnAsync(request, deadline.Token);
 

@@ -67,7 +67,7 @@ public sealed class ToolPolicyTests
         var runtime = new Runtime();
         var definition = Define(ToolEffect.Diagnostic);
         var tools = new ToolRegistry(new Provider(definition));
-        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = granted ? _ => true : null };
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = granted ? new DiagnosticToolGrant(owner, tools, definition.Name) : null };
         var sink = new Sink { Decide = () => new ApprovalDecision(approved) };
         var call = new ToolCall("diagnostic", definition.Name, "{}");
 
@@ -86,13 +86,13 @@ public sealed class ToolPolicyTests
         var runtime = new Runtime();
         var definition = Define(ToolEffect.Diagnostic);
         var tools = new ToolRegistry(new Provider(definition));
-        var granted = true;
-        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = _ => granted };
+        var grant = new DiagnosticToolGrant(owner, tools, definition.Name);
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = grant };
         var sink = new Sink
         {
             Decide = () =>
             {
-                granted = false;
+                grant.Revoke();
                 return new ApprovalDecision(true);
             }
         };
@@ -107,56 +107,91 @@ public sealed class ToolPolicyTests
     }
 
     [TestMethod]
-    [DataRow(false)]
-    [DataRow(true)]
-    public async Task DiagnosticCannotStartIfFinalGrantCheckOutlivesCancellationOrLease(bool takeover)
+    [DataRow("allow")]
+    [DataRow("revoke")]
+    [DataRow("cancel")]
+    [DataRow("takeover")]
+    public async Task DiagnosticAdmissionRechecksGrantAndLeaseAfterWaitingForGate(string reason)
     {
+        var nativeLocks = new OperatingSystemSessionFileLocks();
+        var locks = new AdmissionGate(nativeLocks);
+        _project = new ProjectSessionStore(_storage, locks);
         await using var owner = await AcquireAsync();
         using var caller = new CancellationTokenSource();
-        using var release = new ManualResetEventSlim();
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var runtime = new Runtime();
-        var definition = Define(ToolEffect.Diagnostic);
-        var tools = new ToolRegistry(new Provider(definition));
         var checks = 0;
-        var policy = new SessionToolPolicy(owner, tools, runtime)
+        var runtime = new Runtime
         {
-            DiagnosticGrant = _ =>
+            Validate = () =>
             {
-                if (Interlocked.Increment(ref checks) == 3)
+                if (Interlocked.Increment(ref checks) == 2)
                 {
-                    entered.TrySetResult();
-                    if (!release.Wait(TimeSpan.FromSeconds(10)))
-                        throw new TimeoutException();
+                    locks.Block();
                 }
+
                 return true;
             }
         };
+        var definition = Define(ToolEffect.Diagnostic);
+        var tools = new ToolRegistry(new Provider(definition));
+        var grant = new DiagnosticToolGrant(owner, tools, definition.Name);
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = grant };
         var sink = new Sink();
         var call = new ToolCall("diagnostic", definition.Name, "{}");
-        var dispatch = Task.Run(async () => await policy.DispatchAsync(call, (PermissionMode.Plan, sink), caller.Token));
+        var dispatch = policy.DispatchAsync(call, (PermissionMode.Plan, sink), caller.Token).AsTask();
         SessionAccess? replacement = null;
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            if (takeover)
-                replacement = await _project.TakeoverAsync(owner.ActiveLease!, Token);
-            else
+            await locks.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (reason == "takeover")
+                replacement = await new ProjectSessionStore(_storage, nativeLocks).TakeoverAsync(owner.ActiveLease!, Token);
+            else if (reason == "cancel")
                 caller.Cancel();
-            release.Set();
-            if (takeover)
+            else if (reason == "revoke")
+                grant.Revoke();
+            locks.Release();
+            if (reason == "takeover")
                 await Assert.ThrowsExactlyAsync<SessionOwnershipException>(() => dispatch);
-            else
+            else if (reason == "cancel")
                 await Assert.ThrowsAsync<OperationCanceledException>(() => dispatch);
-            Assert.IsEmpty(runtime.Executions);
+            else
+                Assert.AreEqual(reason != "allow", (await dispatch).IsError);
+            Assert.AreEqual(reason == "allow" ? 1 : 0, runtime.Executions.Count);
             Assert.AreEqual(1, sink.Approvals);
         }
         finally
         {
-            release.Set();
+            locks.Release();
             if (replacement is not null)
                 await replacement.DisposeAsync();
         }
+    }
+
+    [TestMethod]
+    public async Task DiagnosticGrantCannotAuthorizeAnotherRegistryOrNonDiagnosticName()
+    {
+        await using var owner = await AcquireAsync();
+        var runtime = new Runtime();
+        var definition = Define(ToolEffect.Diagnostic);
+        var tools = new ToolRegistry(new Provider(definition));
+        var other = new ToolRegistry(new Provider(definition));
+        var grant = new DiagnosticToolGrant(owner, tools, definition.Name);
+        var policy = new SessionToolPolicy(owner, other, runtime) { DiagnosticGrant = grant };
+        var sink = new Sink();
+        Assert.IsEmpty(policy.ThreadTools());
+        Assert.IsTrue((await policy.DispatchAsync(new ToolCall("forged", definition.Name, "{}"), (PermissionMode.Plan, sink), Token)).IsError);
+        Assert.IsEmpty(runtime.Executions);
+        Assert.AreEqual(0, sink.Approvals);
+        Assert.ThrowsExactly<ArgumentException>(() => new DiagnosticToolGrant(owner, tools, "unknown"));
+        Assert.ThrowsExactly<ArgumentException>(() => new DiagnosticToolGrant(owner,
+            new ToolRegistry(new Provider(Define(ToolEffect.Opaque))), definition.Name));
+
+        await using var replacement = await _project.TakeoverAsync(owner.ActiveLease!, Token);
+        var replacementPolicy = new SessionToolPolicy(replacement, tools, runtime) { DiagnosticGrant = grant };
+        Assert.IsEmpty(replacementPolicy.ThreadTools());
+        Assert.IsTrue((await replacementPolicy.DispatchAsync(
+            new ToolCall("stale", definition.Name, "{}"), (PermissionMode.Plan, sink), Token)).IsError);
+        Assert.IsEmpty(runtime.Executions);
+        Assert.AreEqual(0, sink.Approvals);
     }
 
     [TestMethod]
@@ -166,7 +201,7 @@ public sealed class ToolPolicyTests
         var runtime = new Runtime();
         var definition = Define(ToolEffect.Diagnostic) with { PathArguments = ["path"] };
         var tools = new ToolRegistry(new Provider(definition));
-        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = _ => true };
+        var policy = new SessionToolPolicy(owner, tools, runtime) { DiagnosticGrant = new DiagnosticToolGrant(owner, tools, definition.Name) };
         var sink = new Sink { Decide = () => new ApprovalDecision(true, """{"path":"../outside"}""") };
         var call = new ToolCall("diagnostic", definition.Name, """{"path":"inside"}""");
 
@@ -218,7 +253,7 @@ public sealed class ToolPolicyTests
         var policy = new SessionToolPolicy(owner, tools, runtime)
         {
             UnityGranted = true,
-            DiagnosticGrant = tool => tool.Name == "diagnostic"
+            DiagnosticGrant = new DiagnosticToolGrant(owner, tools, "diagnostic")
         };
         CollectionAssert.AreEqual(new[] { "read", "question", "diagnostic" },
             policy.AdvertisedTools(PermissionMode.Plan).Select(tool => tool.Name).ToArray());
@@ -515,11 +550,32 @@ public sealed class ToolPolicyTests
         public IReadOnlyList<ToolDefinition> Tools { get; } = [tool];
     }
 
+    private sealed class AdmissionGate(ISessionFileLocks locks) : ISessionFileLocks
+    {
+        private volatile bool _blocked;
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Block() => _blocked = true;
+        public void Release() => _blocked = false;
+
+        public IDisposable? TryAcquire(string path)
+        {
+            if (_blocked && Path.GetFileName(path) == "session.lock")
+            {
+                Entered.TrySetResult();
+                return null;
+            }
+
+            return locks.TryAcquire(path);
+        }
+    }
+
     private sealed class Runtime : IWorktreeToolExecutor
     {
         public bool IsWorktree { get; set; }
         public List<BoundedToolInvocation> Executions { get; } = [];
-        public bool ValidateArguments(ToolCall call) => true;
+        public Func<bool> Validate { get; init; } = () => true;
+        public bool ValidateArguments(ToolCall call) => Validate();
 
         public ValueTask<ToolCompleted> ExecuteAsync(BoundedToolInvocation invocation, CancellationToken cancellationToken)
         {

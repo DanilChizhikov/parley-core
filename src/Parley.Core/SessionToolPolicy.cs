@@ -18,7 +18,7 @@ namespace Parley.Core
 
         public bool UnityGranted { get; init; }
 
-        public Func<ToolDefinition, bool>? DiagnosticGrant { get; init; }
+        public DiagnosticToolGrant? DiagnosticGrant { get; init; }
 
         public bool UseLegacyPermissionModes { get; init; }
 
@@ -216,17 +216,22 @@ namespace Parley.Core
             }
 
             invocation = invocation with { ApprovalMessage = execution.Message, Mode = execution.Mode };
-            await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!IsAllowed(execution.Tool, execution.Mode))
-            {
-                return Failure(execution.Original, "The session policy denied this tool call.");
-            }
-
-            execution.Caller.ThrowIfCancellationRequested();
             if (execution.Tool.Effect == ToolEffect.Diagnostic)
             {
+                if (DiagnosticGrant is null || !await _access.AuthorizeDiagnosticAsync(
+                        (DiagnosticGrant, Registry, execution.Tool.Name, execution.Caller), cancellationToken).ConfigureAwait(false) ||
+                    !DiagnosticGrant.Allows(_access, Registry, execution.Tool.Name))
+                {
+                    return Failure(execution.Original, "The session policy denied this tool call.");
+                }
+            }
+            else
+            {
                 await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+                if (!IsAllowed(execution.Tool, execution.Mode))
+                {
+                    return Failure(execution.Original, "The session policy denied this tool call.");
+                }
             }
 
             execution.Caller.ThrowIfCancellationRequested();
@@ -282,7 +287,7 @@ namespace Parley.Core
 
             if (tool.Effect == ToolEffect.Diagnostic)
             {
-                return mode != PermissionMode.DontAsk && DiagnosticGrant?.Invoke(tool) == true;
+                return mode != PermissionMode.DontAsk && DiagnosticGrant?.Allows(_access, Registry, tool.Name) == true;
             }
 
             if (mode == PermissionMode.Plan)
