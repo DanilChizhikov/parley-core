@@ -210,6 +210,107 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    [DataRow("Blocking thread instructions", null)]
+    [DataRow(null, "Legacy collaboration instructions")]
+    [DataRow("Separate thread instructions", "Separate collaboration instructions")]
+    [DataRow(null, null)]
+    public async Task CollaborationPresetsAndThreadInstructionsRemainIndependent(string? threadInstructions, string? collaborationInstructions)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var first = new CodexReplay();
+        var next = new CodexReplay();
+        var runner = Substitute.For<IProcessRunner>();
+        var initial = ValueTask.FromResult<IRunningProcess>(first);
+        var followUp = ValueTask.FromResult<IRunningProcess>(next);
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>()).Returns(initial, followUp);
+        var host = new TurnHost { HoldFirstApproval = true };
+        var options = new CodexOptions
+        {
+            DeveloperInstructions = collaborationInstructions,
+            ThreadDeveloperInstructions = threadInstructions
+        };
+        var backend = new CodexBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var request = Turn() with { Mode = PermissionMode.Plan };
+        var lines = CodexReplay.Load("turn");
+        var running = session.RunTurnAsync(request, token);
+        var opening = new OpeningReplay(first, lines);
+        var thread = await ThreadParametersAsync(opening, token, resume: false);
+        var expectedThread = threadInstructions ?? collaborationInstructions;
+        Assert.AreEqual(expectedThread, thread["developerInstructions"]?.GetValue<string>());
+        Assert.AreEqual(expectedThread is not null, thread.AsObject().ContainsKey("developerInstructions"));
+        Assert.AreEqual("read-only", thread["sandbox"]!.GetValue<string>());
+        var start = await ExpectMethodAsync(first, "turn/start", token);
+        var parameters = start["params"]!;
+        Assert.AreEqual("plan", parameters["collaborationMode"]!["mode"]!.GetValue<string>());
+        var settings = parameters["collaborationMode"]!["settings"]!.AsObject();
+        Assert.IsTrue(settings.ContainsKey("developer_instructions"));
+        Assert.AreEqual(collaborationInstructions, settings["developer_instructions"]?.GetValue<string>());
+        Assert.AreEqual("never", parameters["approvalPolicy"]!.GetValue<string>());
+        Assert.AreEqual("readOnly", parameters["sandboxPolicy"]!["type"]!.GetValue<string>());
+        first.Send(lines[6]);
+        first.Send("""
+            {"id":"denied-write","method":"item/fileChange/requestApproval","params":{"threadId":"thread-example","turnId":"turn-example","itemId":"write"}}
+            """);
+        var denied = await first.ReceiveAsync(token);
+        Assert.AreEqual("denied-write", denied["id"]!.GetValue<string>());
+        Assert.AreEqual("decline", denied["result"]!["decision"]!.GetValue<string>());
+        Assert.IsFalse(host.ApprovalStarted.Task.IsCompleted);
+        first.Send(lines[13]);
+        await host.ApprovalStarted.Task.WaitAsync(token);
+        Assert.IsFalse(running.IsCompleted);
+        Assert.IsFalse(first.HasPendingRequest());
+        var decision = new ApprovalDecision(true, """{"answers":{"color":["Blue"]}}""");
+        host.Approval.SetResult(decision);
+        var answer = await first.ReceiveAsync(token);
+        Assert.AreEqual("question-1", answer["id"]!.GetValue<string>());
+        Assert.AreEqual("Blue", answer["result"]!["answers"]!["color"]!["answers"]![0]!.GetValue<string>());
+        first.Send("""
+            {"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"plan-example","type":"plan","text":"# Final plan"}}}
+            """);
+        first.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await running.WaitAsync(token)).Status);
+        var approvals = host.Events.OfType<ApprovalRequested>().Select(message => message.Call).ToArray();
+        Assert.HasCount(2, approvals);
+        Assert.AreEqual("AskUserQuestion", approvals[0].Name);
+        Assert.AreEqual("ExitPlanMode", approvals[1].Name);
+        Assert.IsTrue(approvals[1].IsPlanReview);
+        StringAssert.Contains(approvals[1].ArgumentsJson, "# Final plan");
+
+        var following = request with { Prompt = "Implement the plan.", Mode = PermissionMode.Manual };
+        var continuation = session.RunTurnAsync(following, token);
+        var resume = new OpeningReplay(next, lines);
+        var resumed = await ThreadParametersAsync(resume, token, resume: true);
+        Assert.AreEqual("thread-example", resumed["threadId"]!.GetValue<string>());
+        Assert.AreEqual(expectedThread, resumed["developerInstructions"]?.GetValue<string>());
+        Assert.AreEqual(expectedThread is not null, resumed.AsObject().ContainsKey("developerInstructions"));
+        var continued = await ExpectMethodAsync(next, "turn/start", token);
+        var collaboration = continued["params"]!["collaborationMode"]!;
+        Assert.AreEqual("default", collaboration["mode"]!.GetValue<string>());
+        var defaultSettings = collaboration["settings"]!.AsObject();
+        Assert.IsTrue(defaultSettings.ContainsKey("developer_instructions"));
+        Assert.AreEqual(collaborationInstructions, defaultSettings["developer_instructions"]?.GetValue<string>());
+        next.Send(lines[6]);
+        next.Send(lines[15]);
+        Assert.AreEqual(TurnStatus.Completed, (await continuation.WaitAsync(token)).Status);
+    }
+
+    private static async Task<JsonNode> ThreadParametersAsync(OpeningReplay replay, CancellationToken token, bool resume)
+    {
+        var process = replay.Process;
+        await ExpectMethodAsync(process, "initialize", token);
+        process.Send(replay.Lines[0]);
+        await ExpectMethodAsync(process, "initialized", token);
+        await ExpectMethodAsync(process, "account/read", token);
+        process.Send(replay.Lines[1]);
+        var method = resume ? "thread/resume" : "thread/start";
+        var thread = await ExpectMethodAsync(process, method, token);
+        process.Send(replay.Lines[2]);
+        return thread["params"]!;
+    }
+
+    [TestMethod]
     public async Task CancelSettlesPlanReviewWithoutSendingANativeApproval()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));

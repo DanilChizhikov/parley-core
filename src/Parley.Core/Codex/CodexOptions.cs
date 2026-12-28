@@ -6,6 +6,8 @@ namespace Parley.Core.Codex
 
         public string? DeveloperInstructions { get; init; }
 
+        public string? ThreadDeveloperInstructions { get; init; }
+
         public string? NativeHome { get; init; }
 
         public bool UseNativeToolPolicy { get; init; }
