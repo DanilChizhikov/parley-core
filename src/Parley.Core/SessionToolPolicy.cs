@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,8 @@ namespace Parley.Core
         public ToolRegistry Registry { get; }
 
         public bool UnityGranted { get; init; }
+
+        public DiagnosticToolGrant? DiagnosticGrant { get; init; }
 
         public bool UseLegacyPermissionModes { get; init; }
 
@@ -78,6 +81,38 @@ namespace Parley.Core
             throw new AgentBackendException("tool_mode_unavailable", "This tool permission mode requires a verified worktree runtime.");
         }
 
+        public IReadOnlyList<ToolDefinition> AdvertisedTools(PermissionMode mode)
+        {
+            var definitions = Registry.Tools;
+            var available = new List<ToolDefinition>(definitions.Count);
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                var tool = definitions[i];
+                if ((mode != PermissionMode.Plan && tool.Effect != ToolEffect.Diagnostic) || IsAllowed(tool, mode))
+                {
+                    available.Add(tool);
+                }
+            }
+
+            return available.AsReadOnly();
+        }
+
+        public IReadOnlyList<ToolDefinition> ThreadTools()
+        {
+            var definitions = Registry.Tools;
+            var available = new List<ToolDefinition>(definitions.Count);
+            for (var i = 0; i < definitions.Count; i++)
+            {
+                var tool = definitions[i];
+                if (tool.Effect != ToolEffect.Diagnostic || IsAllowed(tool, PermissionMode.Manual))
+                {
+                    available.Add(tool);
+                }
+            }
+
+            return available.AsReadOnly();
+        }
+
         public async ValueTask<ToolCompleted> DispatchAsync(
             ToolCall call, (PermissionMode Mode, IAgentSink Sink) turn, CancellationToken cancellationToken)
         {
@@ -97,9 +132,7 @@ namespace Parley.Core
                 return Failure(call, "Unknown tool.");
             }
 
-            if ((tool.RequiresUnityGrant && !UnityGranted) ||
-                (turn.Mode == PermissionMode.Plan && (tool.RequiresUnityGrant || tool.Effect is not (ToolEffect.Read or ToolEffect.UserInput))) ||
-                (turn.Mode == PermissionMode.DontAsk && tool.Effect != ToolEffect.Read))
+            if (!IsAllowed(tool, turn.Mode))
             {
                 return Failure(call, "The session policy denied this tool call.");
             }
@@ -124,7 +157,7 @@ namespace Parley.Core
                 approved = call with { ArgumentsJson = decision.UpdatedArgumentsJson ?? call.ArgumentsJson };
             }
 
-            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage, turn.Mode);
+            var execution = (Tool: tool, Original: call, Approved: approved, Message: approvalMessage, turn.Mode, Caller: cancellationToken);
             var deadline = (turn.Sink as TurnSink)?.ToolDeadline ?? Timeout.InfiniteTimeSpan;
             if (deadline == Timeout.InfiniteTimeSpan)
             {
@@ -144,7 +177,7 @@ namespace Parley.Core
         }
 
         private async ValueTask<ToolCompleted> ExecuteAsync(
-            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode, CancellationToken Caller) execution,
             CancellationToken cancellationToken)
         {
             for (var attempt = 0; ; attempt++)
@@ -155,7 +188,7 @@ namespace Parley.Core
                 {
                     return await ExecuteAttemptAsync(execution, retry, cancellationToken).ConfigureAwait(false);
                 }
-                catch (TransientToolException) when (retry && !cancellationToken.IsCancellationRequested)
+                catch (TransientToolException) when (retry && !cancellationToken.IsCancellationRequested && !execution.Caller.IsCancellationRequested)
                 {
                     await TransientRetry.BackoffAsync(attempt, cancellationToken).ConfigureAwait(false);
                 }
@@ -163,9 +196,14 @@ namespace Parley.Core
         }
 
         private async ValueTask<ToolCompleted> ExecuteAttemptAsync(
-            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode) execution,
+            (ToolDefinition Tool, ToolCall Original, ToolCall Approved, string? Message, PermissionMode Mode, CancellationToken Caller) execution,
             bool retry, CancellationToken cancellationToken)
         {
+            if (!IsAllowed(execution.Tool, execution.Mode))
+            {
+                return Failure(execution.Original, "The session policy denied this tool call.");
+            }
+
             var invocation = Prepare(execution.Tool, execution.Original);
             if (invocation is not null && execution.Approved.ArgumentsJson != execution.Original.ArgumentsJson)
             {
@@ -177,16 +215,38 @@ namespace Parley.Core
                 return Failure(execution.Original, "Invalid approved arguments or paths outside the working directory.");
             }
 
-            invocation = invocation with { ApprovalMessage = execution.Message, Mode = execution.Mode };
-            await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+            invocation = invocation with
+            {
+                ApprovalMessage = execution.Message, Mode = execution.Mode, CallerCancellationToken = execution.Caller
+            };
+            if (execution.Tool.Effect == ToolEffect.Diagnostic)
+            {
+                if (DiagnosticGrant is null || !await _access.AuthorizeDiagnosticAsync(
+                        (DiagnosticGrant, Registry, execution.Tool.Name, execution.Caller), cancellationToken).ConfigureAwait(false) ||
+                    !DiagnosticGrant.Allows(_access, Registry, execution.Tool.Name))
+                {
+                    return Failure(execution.Original, "The session policy denied this tool call.");
+                }
+            }
+            else
+            {
+                await _access.EnsureWritableAsync(cancellationToken).ConfigureAwait(false);
+                if (!IsAllowed(execution.Tool, execution.Mode))
+                {
+                    return Failure(execution.Original, "The session policy denied this tool call.");
+                }
+            }
+
+            execution.Caller.ThrowIfCancellationRequested();
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 var result = await _executor.ExecuteAsync(invocation, cancellationToken).ConfigureAwait(false);
+                execution.Caller.ThrowIfCancellationRequested();
                 cancellationToken.ThrowIfCancellationRequested();
                 return result with { CallId = execution.Original.Id };
             }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested &&
+            catch (Exception error) when (!execution.Caller.IsCancellationRequested && !cancellationToken.IsCancellationRequested &&
                 (!retry || error is not TransientToolException))
             {
                 return Failure(execution.Original, "Tool execution failed.");
@@ -222,8 +282,28 @@ namespace Parley.Core
             return false;
         }
 
+        private bool IsAllowed(ToolDefinition tool, PermissionMode mode)
+        {
+            if (tool.RequiresUnityGrant && !UnityGranted)
+            {
+                return false;
+            }
+
+            if (tool.Effect == ToolEffect.Diagnostic)
+            {
+                return mode != PermissionMode.DontAsk && DiagnosticGrant?.Allows(_access, Registry, tool.Name) == true;
+            }
+
+            if (mode == PermissionMode.Plan)
+            {
+                return !tool.RequiresUnityGrant && tool.Effect is ToolEffect.Read or ToolEffect.UserInput;
+            }
+
+            return mode != PermissionMode.DontAsk || tool.Effect == ToolEffect.Read;
+        }
+
         private bool RequiresApproval(PermissionMode mode, ToolEffect effect) =>
-            effect == ToolEffect.UserInput ||
+            effect is ToolEffect.UserInput or ToolEffect.Diagnostic ||
             (mode == PermissionMode.Manual && (!UseLegacyPermissionModes || effect != ToolEffect.Read)) ||
             (mode == PermissionMode.Auto && effect != ToolEffect.Read) ||
             (mode == PermissionMode.AcceptEdits && effect is not (ToolEffect.Read or ToolEffect.Edit));

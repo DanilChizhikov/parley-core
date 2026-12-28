@@ -344,7 +344,7 @@ namespace Parley.Core.Codex
                 parameters["model"] = _options.Model;
             }
 
-            if (!governed && _options.DeveloperInstructions is { } instructions)
+            if (!governed && (_options.ThreadDeveloperInstructions ?? _options.DeveloperInstructions) is { } instructions)
             {
                 parameters["developerInstructions"] = instructions;
             }
@@ -363,7 +363,7 @@ namespace Parley.Core.Codex
             }
             else if (_options.UseNativeToolPolicy)
             {
-                var tools = request.ToolPolicy!.Registry.Tools.Select(CodexGovernance.DeclareTool);
+                var tools = request.ToolPolicy!.ThreadTools().Select(CodexGovernance.DeclareTool);
                 parameters["dynamicTools"] = new JArray(tools);
             }
 

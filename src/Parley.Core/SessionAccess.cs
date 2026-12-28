@@ -40,6 +40,15 @@ namespace Parley.Core
         public ValueTask EnsureWritableAsync(CancellationToken cancellationToken = default) =>
             _project.EnsureWritableAsync(this, cancellationToken);
 
+        public ValueTask<IDisposable> AcquireEffectAdmissionAsync(
+            CancellationToken callerCancellationToken, CancellationToken cancellationToken = default) =>
+            _project.AcquireEffectAdmissionAsync(this, callerCancellationToken, cancellationToken);
+
+        internal ValueTask<bool> AuthorizeDiagnosticAsync(
+            (DiagnosticToolGrant Grant, ToolRegistry Registry, string Name, CancellationToken Caller) admission,
+            CancellationToken cancellationToken) =>
+            _project.AuthorizeDiagnosticAsync(this, admission, cancellationToken);
+
         public IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(
             long position = 0, CancellationToken cancellationToken = default) =>
             _store.ReadHistoryAsync(Metadata.Id, position, cancellationToken);

@@ -521,6 +521,59 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow(ToolEffect.Diagnostic, true, true)]
+    [DataRow(ToolEffect.Diagnostic, true, false)]
+    [DataRow(ToolEffect.Diagnostic, false, true)]
+    [DataRow(ToolEffect.Opaque, true, true)]
+    public async Task PlanDiagnosticCatalogAndExecutionRespectGrantAndApproval(ToolEffect effect, bool granted, bool approved)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        runner.Process.InspectCatalog = true;
+        var host = new ReplayHost { Approve = approved };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", effect, PermissionMode.Plan, granted);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        var allowed = effect == ToolEffect.Diagnostic && granted;
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        Assert.AreEqual(effect != ToolEffect.Diagnostic || granted ? 1 : 0, runner.Process.Catalog!.Count);
+        Assert.AreEqual(allowed ? 1 : 0, host.Events.OfType<ApprovalRequested>().Count());
+        Assert.AreEqual(!(allowed && approved), runner.Process.McpWasError);
+        Assert.AreEqual("deny", runner.Process.Permission);
+    }
+
+    [TestMethod]
+    public async Task NativeClaudePlanCatalogKeepsEditThroughApprovedModeTransition()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        runner.Process.InspectCatalog = true;
+        runner.Process.ApprovePlanThenTool = true;
+        var decision = new ApprovalDecision(true) { ApprovedMode = PermissionMode.AcceptEdits };
+        var host = new ReplayHost { Decision = decision };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Edit, PermissionMode.Plan);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+        Assert.AreEqual("test", (string?)runner.Process.Catalog![0]!["name"]);
+        Assert.AreEqual("allow", runner.Process.PlanPermission);
+        Assert.AreEqual(false, runner.Process.McpWasError);
+        Assert.AreEqual(1, host.Events.OfType<ApprovalRequested>().Count());
+    }
+
+    [TestMethod]
     [DataRow(true, true, null)]
     [DataRow(true, false, "tool_mode_unavailable")]
     [DataRow(false, true, "claude_governed_runtime_unavailable")]
@@ -906,6 +959,14 @@ public sealed class ClaudeCodeTests
 
         public bool CheckToolPolicy { get; set; }
 
+        public bool InspectCatalog { get; set; }
+
+        public bool ApprovePlanThenTool { get; set; }
+
+        public string? PlanPermission { get; private set; }
+
+        public JArray? Catalog { get; private set; }
+
         public bool? McpWasError { get; private set; }
 
         public string? Permission { get; private set; }
@@ -994,21 +1055,54 @@ public sealed class ClaudeCodeTests
                 Prompts++;
                 if (CheckToolPolicy)
                 {
-                    _output.Send("""
-                        {"type":"control_request","request_id":"mcp","request":{"subtype":"mcp_message","server_name":"parley","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test","arguments":{}}}}}
-                        """);
+                    if (InspectCatalog)
+                    {
+                        _output.Send("""
+                            {"type":"control_request","request_id":"catalog","request":{"subtype":"mcp_message","server_name":"parley","message":{"jsonrpc":"2.0","id":2,"method":"tools/list"}}}
+                            """);
+                    }
+                    else
+                    {
+                        SendToolCall();
+                    }
                 }
                 else
                 {
                     SendFixture(0, 5);
                 }
             }
+            else if ((string?)command["response"]?["request_id"] == "catalog")
+            {
+                Catalog = (JArray?)command["response"]?["response"]?["mcp_response"]?["result"]?["tools"];
+                if (ApprovePlanThenTool)
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"plan-review","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"plan","input":{"plan":"Inspect then edit."}}}
+                        """);
+                }
+                else
+                {
+                    SendToolCall();
+                }
+            }
+            else if ((string?)command["response"]?["request_id"] == "plan-review")
+            {
+                PlanPermission = (string?)command["response"]?["response"]?["behavior"];
+                SendToolCall();
+            }
             else if ((string?)command["response"]?["request_id"] == "mcp")
             {
                 McpWasError = (bool?)command["response"]?["response"]?["mcp_response"]?["result"]?["isError"];
-                _output.Send("""
-                    {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
-                    """);
+                if (ApprovePlanThenTool)
+                {
+                    _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
+                }
+                else
+                {
+                    _output.Send("""
+                        {"type":"control_request","request_id":"policy","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}
+                        """);
+                }
             }
             else if ((string?)command["response"]?["request_id"] == "policy")
             {
@@ -1019,6 +1113,13 @@ public sealed class ClaudeCodeTests
             {
                 SendFixture(5, _fixture.Length);
             }
+        }
+
+        private void SendToolCall()
+        {
+            _output.Send("""
+                {"type":"control_request","request_id":"mcp","request":{"subtype":"mcp_message","server_name":"parley","message":{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"test","arguments":{}}}}}
+                """);
         }
 
         private void Reply(JObject command, JObject? payload)

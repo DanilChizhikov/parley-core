@@ -6,6 +6,7 @@ namespace Parley.Core
         Read = 1,
         Edit = 2,
         Process = 3,
-        UserInput = 4
+        UserInput = 4,
+        Diagnostic = 5,
     }
 }

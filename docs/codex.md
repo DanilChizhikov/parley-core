@@ -12,6 +12,8 @@ Manual uses a read-only sandbox and requests approval for actions outside it. Ac
 
 Core hosts decide through `ISessionHost.RequestApprovalAsync`. Approvals apply to the original native operation. If the host supplies replacement arguments for a native operation, the adapter declines it. User input accepts `UpdatedArgumentsJson` with an `answers` object keyed by question ID, or an answer in `Message`. Ctrl+C interrupts the active turn and stops the child process if it does not settle.
 
+Core hosts can set `CodexOptions.ThreadDeveloperInstructions` for developer guidance on native thread start, resume, and fork while leaving the built-in collaboration instructions intact. The existing `DeveloperInstructions` option continues to override collaboration-mode instructions and is used as thread guidance when `ThreadDeveloperInstructions` is unset. Leave `DeveloperInstructions` unset to keep the native Plan and Default presets when switching modes.
+
 The console shows plan steps as Codex updates them. After a successful planning turn it presents the final plan for review. In interactive mode, enter `yes` to continue in Manual using the same Codex thread, or enter feedback to revise the plan. A blank answer or `no` ends the interaction. Without interactive input the console leaves the plan for review and stops after the planning turn.
 
 ## Authentication
