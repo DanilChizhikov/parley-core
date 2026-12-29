@@ -35,6 +35,7 @@ The console prints `Echo: Hello, Parley`, declines the example tool request, and
 - Route tool calls through a registry and permission policy, with approval decisions supplied by the host.
 - Track turn status, set timeouts, and cancel active turns.
 - Expose MCP tools over stdio or Streamable HTTP and load Markdown skills from global and project directories.
+- Embed the separate [Personal Dot relay contract](docs/personal-dot.md) with host-owned durable conversation storage and an explicitly configured HTTPS relay (no built-in external service connection).
 
 ## Usage
 
