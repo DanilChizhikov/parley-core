@@ -30,6 +30,7 @@ namespace Parley.Core.Claude
         private bool _rateLimited;
         private bool _authenticationFailed;
         private Task _questions = Task.CompletedTask;
+        private Task _modeTransition = Task.CompletedTask;
 
         internal ClaudeTurn((ClaudeTransport Transport, ClaudeRoute Route) stream, IAgentSink sink, ToolPolicy policy, string? promptId)
         {
@@ -240,12 +241,22 @@ namespace Parley.Core.Claude
             var request = message["request"] as JObject ?? new JObject();
             var name = (string?)request["tool_name"];
             var earlyPlan = name == "ExitPlanMode" && !_questions.IsCompleted;
-            var respond = new ControlRequest(id, request, _mapped) { EarlyPlan = earlyPlan };
+            var respond = new ControlRequest(id, request, _mapped)
+            {
+                EarlyPlan = earlyPlan,
+                QuestionBarrier = _questions,
+                ModeTransition = _modeTransition,
+                LifetimeToken = token
+            };
             var pending = new PendingControl(cancellation);
             pending.Response = RespondAsync(respond, pending);
             if (name == "AskUserQuestion")
             {
                 _questions = Task.WhenAll(_questions, pending.Response);
+            }
+            if (name == "ExitPlanMode")
+            {
+                _modeTransition = pending.Response;
             }
             _pending.Add(id, pending);
         }
@@ -253,13 +264,17 @@ namespace Parley.Core.Claude
         private async Task RespondAsync(ControlRequest control, PendingControl pending)
         {
             var token = pending.Cancellation.Token;
+            var wireSent = false;
+            PermissionMode? appliedMode = null;
             try
             {
+                await control.ModeTransition.ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
                 JObject response;
                 switch ((string?)control.Body["subtype"])
                 {
                     case "can_use_tool" when control.EarlyPlan:
-                        await _questions.ConfigureAwait(false);
+                        await control.QuestionBarrier.ConfigureAwait(false);
                         var revise = new ApprovalDecision(false, Message: "Revise the plan using the answers before requesting approval.");
                         var rejected = ClaudeWire.Permission(revise, new JObject());
                         response = ClaudeWire.Reply(control.Id, rejected);
@@ -291,12 +306,17 @@ namespace Parley.Core.Claude
                             name is not ("AskUserQuestion" or "EnterPlanMode" or "ExitPlanMode")
                             ? new ApprovalDecision(true)
                             : await _sink.RequestApprovalAsync(call, token).ConfigureAwait(false);
-                        if (call.IsPlanReview && approval.Allowed && approval.ApprovedMode is PermissionMode.Manual or PermissionMode.AcceptEdits)
-                        {
-                            _bridge.Mode = approval.ApprovedMode.Value;
-                        }
-
                         var permission = ClaudeWire.Permission(approval, input, name);
+                        if (call.IsPlanReview && approval.Allowed &&
+                            approval.ApprovedMode is PermissionMode.Manual or PermissionMode.AcceptEdits &&
+                            (string?)permission["behavior"] == "allow" &&
+                            permission["updatedPermissions"] is JArray { Count: 1 } updates &&
+                            (string?)updates[0]?["type"] == "setMode" &&
+                            (string?)updates[0]?["destination"] == "session" &&
+                            (string?)updates[0]?["mode"] == (approval.ApprovedMode == PermissionMode.Manual ? "default" : "acceptEdits"))
+                        {
+                            appliedMode = approval.ApprovedMode.Value;
+                        }
                         if (call.IsPlanReview && approval.Allowed && approval.ApprovedMode == PermissionMode.BypassPermissions)
                         {
                             _bypassReview = toolId;
@@ -318,15 +338,24 @@ namespace Parley.Core.Claude
                 }
 
                 await _transport.WriteAsync(response, token).ConfigureAwait(false);
+                wireSent = true;
+                if (appliedMode is { } mode)
+                {
+                    _bridge.Mode = mode;
+                    if (!control.LifetimeToken.IsCancellationRequested)
+                    {
+                        await _sink.PublishAsync(new PermissionModeApplied(mode), control.LifetimeToken).ConfigureAwait(false);
+                    }
+                }
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested || control.LifetimeToken.IsCancellationRequested)
             {
-                if (!pending.Withdrawn)
+                if (!wireSent && !pending.Withdrawn)
                 {
                     await AnswerAbandonedAsync(control).ConfigureAwait(false);
                 }
             }
-            catch (Exception error) when (!token.IsCancellationRequested && error is not SessionPersistenceException)
+            catch (Exception error) when (!wireSent && !token.IsCancellationRequested && error is not SessionPersistenceException)
             {
                 var failure = ClaudeWire.Error(control.Id);
                 await _transport.WriteAsync(failure, token).ConfigureAwait(false);
@@ -431,6 +460,12 @@ namespace Parley.Core.Claude
         private sealed record ControlRequest(string Id, JObject Body, Task After)
         {
             internal bool EarlyPlan { get; init; }
+
+            internal Task QuestionBarrier { get; init; } = Task.CompletedTask;
+
+            internal Task ModeTransition { get; init; } = Task.CompletedTask;
+
+            internal CancellationToken LifetimeToken { get; init; }
         }
 
         private sealed class PendingControl

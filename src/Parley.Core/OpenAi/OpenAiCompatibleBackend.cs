@@ -13,6 +13,7 @@ namespace Parley.Core.OpenAi
 {
     public sealed class OpenAiCompatibleBackend : IAgentBackend
     {
+        private const int MaximumPlanResponseLength = 256_000;
         private const string CompactPrompt = "Summarize our conversation for future reference. Include the goal, decisions, files touched, current state and open tasks. Reply with the summary only.";
         private readonly OpenAiCompatibleOptions _options;
         private readonly OpenAiChatClient _client;
@@ -197,10 +198,18 @@ namespace Parley.Core.OpenAi
                 {
                     var request = (System: system, Tools: definitions, TextTools: _options.TextToolCalls, turn.Secret);
                     var round = await ReadRoundAsync(request, turn.Sink, cancellationToken).ConfigureAwait(false);
-                    await FinishRoundAsync(round, (turn.Request, turn.Sink, turn.Tools), cancellationToken)
+                    var proposedPlan = turn.Request.Mode == PermissionMode.Plan && round.Calls.Count == 0
+                        ? PlanResponse(round.Text) : null;
+                    await FinishRoundAsync(round, (turn.Request, turn.Sink, turn.Tools, proposedPlan), cancellationToken)
                         .ConfigureAwait(false);
                     if (round.Calls.Count == 0)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (proposedPlan is not null)
+                        {
+                            await turn.Sink.PublishAsync(new PlanModeResponseReported(proposedPlan), cancellationToken).ConfigureAwait(false);
+                        }
+
                         return;
                     }
                 }
@@ -217,6 +226,9 @@ namespace Parley.Core.OpenAi
                 throw;
             }
         }
+
+        private static string? PlanResponse(string text) =>
+            text.Length <= MaximumPlanResponseLength && !string.IsNullOrWhiteSpace(text) ? text : null;
 
         private JObject CreateUserMessage(TurnRequest request)
         {
@@ -385,7 +397,7 @@ namespace Parley.Core.OpenAi
 
         private async Task FinishRoundAsync(
             OpenAiRound round,
-            (TurnRequest Request, IAgentSink Sink, OpenAiTools Tools) context,
+            (TurnRequest Request, IAgentSink Sink, OpenAiTools Tools, string? PlanResponse) context,
             CancellationToken cancellationToken)
         {
             var assistant = OpenAiHistory.Message("assistant", round.AssistantText);
@@ -450,7 +462,7 @@ namespace Parley.Core.OpenAi
             {
                 var messages = new JArray(group);
                 var serialized = messages.ToString(Formatting.None);
-                await bound.CommitOpenAiRoundAsync(serialized, cancellationToken).ConfigureAwait(false);
+                await bound.CommitOpenAiRoundAsync(serialized, context.PlanResponse, cancellationToken).ConfigureAwait(false);
             }
         }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.2] - 2026-12-29
+
+### Fixed
+
+- Claude Code now reports authoritative final tool arguments when streamed input was incomplete, preserves the structured result of unambiguous top-level task tools, and prevents unrelated or duplicate messages from replacing the active tool call.
+- Native Claude plan approval now reports the permission mode actually sent to the CLI. Denied, failed, cancelled and restart-only approvals do not report a mode transition.
+- OpenAI-compatible Plan turns report the final successful response as a proposed plan, without interpreting ordinary chat, intermediate tool rounds or unsuccessful turns as plans.
+
+The compatible `ToolInputSnapshot`, `ToolCompleted.StructuredResultJson`, `PermissionModeApplied` and `PlanModeResponseReported` events/fields allow hosts to update their plan, task and permission displays without changing older session record kinds.
+
 ## [0.8.1] - 2026-12-28
 
 ### Added

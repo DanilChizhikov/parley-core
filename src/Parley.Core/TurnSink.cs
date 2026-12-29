@@ -127,13 +127,13 @@ namespace Parley.Core
         internal IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(CancellationToken cancellationToken) =>
             _publication.Journal!.ReadHistoryAsync(cancellationToken);
 
-        internal async ValueTask CommitOpenAiRoundAsync(string messages, CancellationToken cancellationToken)
+        internal async ValueTask CommitOpenAiRoundAsync(string messages, string? planResponse, CancellationToken cancellationToken)
         {
             await _eventGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 EnsureActive();
-                await _publication.Journal!.CommitOpenAiRoundAsync(TurnId, messages).ConfigureAwait(false);
+                await _publication.Journal!.CommitOpenAiRoundAsync(TurnId, messages, planResponse).ConfigureAwait(false);
             }
             finally
             {
