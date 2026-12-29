@@ -80,10 +80,15 @@ namespace Parley.Core
         internal IAsyncEnumerable<SessionHistoryEntry> ReadHistoryAsync(CancellationToken cancellationToken) =>
             _binding.Store.ReadHistoryAsync(_binding.Metadata.Id, cancellationToken: cancellationToken);
 
-        internal ValueTask CommitOpenAiRoundAsync(Guid turnId, string messages)
+        internal ValueTask CommitOpenAiRoundAsync(Guid turnId, string messages, string? planResponse)
         {
             ThrowIfFailed();
-            var record = new SessionRecord("openai_round", turnId) { Result = messages };
+            var record = new SessionRecord("openai_round", turnId)
+            {
+                Result = messages,
+                Code = planResponse is null ? null : PlanModeResponseReported.JournalCode,
+                Text = planResponse
+            };
             return AppendAsync(record);
         }
 
@@ -135,8 +140,10 @@ namespace Parley.Core
                 BackendEventReceived { Event: ToolStarted value } => Tool("tool_started", turn, value.Call),
                 BackendEventReceived { Event: ToolInputDelta value } =>
                     new SessionRecord("tool_input", turn) { CallId = value.CallId, ArgumentsJson = value.PartialJson },
+                BackendEventReceived { Event: ToolInputSnapshot value } =>
+                    new SessionRecord("tool_input", turn) { CallId = value.CallId, ArgumentsJson = string.Empty, UpdatedArgumentsJson = value.ArgumentsJson },
                 BackendEventReceived { Event: ToolCompleted value } =>
-                    new SessionRecord("tool_completed", turn) { CallId = value.CallId, Result = value.Result, IsError = value.IsError },
+                    new SessionRecord("tool_completed", turn) { CallId = value.CallId, Result = value.Result, IsError = value.IsError, Text = value.StructuredResultJson },
                 BackendEventReceived { Event: BackendSessionStarted value } =>
                     BackendSession(value, turn),
                 BackendEventReceived { Event: BackendNotice value } =>
