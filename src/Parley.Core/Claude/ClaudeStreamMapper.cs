@@ -13,7 +13,8 @@ namespace Parley.Core.Claude
         private readonly Dictionary<string, string> _messages = new Dictionary<string, string>();
         private readonly Dictionary<BlockKey, StreamedBlock> _streamed = new Dictionary<BlockKey, StreamedBlock>();
         private readonly Dictionary<BlockKey, string> _toolIds = new Dictionary<BlockKey, string>();
-        private readonly HashSet<string> _startedTools = new HashSet<string>();
+        private const int MaximumTaskResultLength = 256_000;
+        private readonly Dictionary<string, ToolObservation> _startedTools = new Dictionary<string, ToolObservation>();
         private bool _hasText;
         private string? _sessionId;
 
@@ -96,7 +97,7 @@ namespace Parley.Core.Claude
             var key = new BlockKey(parent, id ?? string.Empty, index);
             if (type == "content_block_start" && packet["content_block"] is JObject block)
             {
-                AddBlock(key, block, events);
+                AddBlock(key, (block, false), events);
             }
             else if (type == "content_block_delta" && packet["delta"] is JObject delta)
             {
@@ -136,7 +137,7 @@ namespace Parley.Core.Claude
                         }
                         else
                         {
-                            AddBlock(key, block, events);
+                            AddBlock(key, (block, true), events);
                         }
                     }
                 }
@@ -174,8 +175,9 @@ namespace Parley.Core.Claude
             return _streamed.ContainsKey(position) ? position with { Index = -1 - position.Index } : position;
         }
 
-        private void AddBlock(BlockKey key, JObject block, List<BackendEvent> events)
+        private void AddBlock(BlockKey key, (JObject Block, bool Authoritative) observed, List<BackendEvent> events)
         {
+            var block = observed.Block;
             var type = (string?)block["type"];
             if (type is "text" or "thinking")
             {
@@ -185,14 +187,46 @@ namespace Parley.Core.Claude
             else if (type is "tool_use" or "server_tool_use" && (string?)block["id"] is { } id &&
                 (string?)block["name"] is { } name)
             {
-                _toolIds[key] = id;
-                if (_startedTools.Add(id))
+                var arguments = block["input"] as JObject;
+                var authoritative = observed.Authoritative && arguments is not null;
+                if (_startedTools.TryGetValue(id, out var prior))
                 {
-                    var input = block["input"] is JObject arguments ? ClaudeWire.Serialize(arguments) : "{}";
-                    var call = new ToolCall(id, name, input);
-                    var started = new ToolStarted(call);
-                    events.Add(started);
+                    if (prior.Parent != key.Parent || prior.Name != name ||
+                        prior.MessageId.Length != 0 && key.MessageId.Length != 0 && prior.MessageId != key.MessageId)
+                    {
+                        return;
+                    }
+
+                    if (prior.MessageId.Length == 0 && key.MessageId.Length != 0)
+                    {
+                        prior = prior with { MessageId = key.MessageId };
+                        _startedTools[id] = prior;
+                    }
+
+                    if (!observed.Authoritative)
+                    {
+                        _toolIds[key] = id;
+                    }
+
+                    if (authoritative && !prior.Authoritative && arguments is not null)
+                    {
+                        _startedTools[id] = prior with { Authoritative = true };
+                        events.Add(new ToolInputSnapshot(id, ClaudeWire.Serialize(arguments)));
+                    }
+
+                    return;
                 }
+
+                if (!observed.Authoritative)
+                {
+                    _toolIds[key] = id;
+                }
+
+                _startedTools.Add(id, new ToolObservation(key.Parent, key.MessageId, name, authoritative));
+                var input = arguments is not null ? ClaudeWire.Serialize(arguments) : "{}";
+                var call = new ToolCall(id, name, input);
+                var started = new ToolStarted(call);
+                events.Add(started);
             }
         }
 
@@ -209,6 +243,7 @@ namespace Parley.Core.Claude
                     AddText(key, reasoning, events);
                     break;
                 case "input_json_delta" when _toolIds.TryGetValue(key, out var id) &&
+                    _startedTools.TryGetValue(id, out var tool) && !tool.Authoritative &&
                     (string?)delta["partial_json"] is { } partial:
                     var input = new ToolInputDelta(id, partial);
                     events.Add(input);
@@ -236,13 +271,24 @@ namespace Parley.Core.Claude
             events.Add(delta);
         }
 
-        private static void AddToolResults(JObject message, List<BackendEvent> events)
+        private void AddToolResults(JObject message, List<BackendEvent> events)
         {
             if (message["message"]?["content"] is not JArray blocks)
             {
                 return;
             }
 
+            var resultCount = 0;
+            for (var i = 0; i < blocks.Count; i++)
+            {
+                if (blocks[i] is JObject item && (string?)item["type"] == "tool_result")
+                {
+                    resultCount++;
+                }
+            }
+
+            var parent = (string?)message["parent_tool_use_id"] ?? string.Empty;
+            var structured = resultCount == 1 && parent.Length == 0 ? message["tool_use_result"] : null;
             for (var i = 0; i < blocks.Count; i++)
             {
                 if (blocks[i] is JObject block && (string?)block["type"] == "tool_result" &&
@@ -252,10 +298,26 @@ namespace Parley.Core.Claude
                     var text = content?.Type == JTokenType.String ? (string?)content ?? string.Empty
                         : content is null ? string.Empty : ClaudeWire.Serialize(content);
                     var isError = (bool?)block["is_error"] == true;
-                    var completed = new ToolCompleted(id, text, isError);
+                    var completed = new ToolCompleted(id, text, isError)
+                    {
+                        StructuredResultJson = isError ? null : ReadTaskResult(id, structured)
+                    };
                     events.Add(completed);
                 }
             }
+        }
+
+        private string? ReadTaskResult(string id, JToken? structured)
+        {
+            if (structured is not (JObject or JArray) ||
+                !_startedTools.TryGetValue(id, out var tool) || tool.Parent.Length != 0 ||
+                tool.Name is not ("TaskCreate" or "TaskUpdate" or "TaskGet" or "TaskList" or "TodoWrite"))
+            {
+                return null;
+            }
+
+            var json = ClaudeWire.Serialize(structured);
+            return json.Length <= MaximumTaskResultLength ? json : null;
         }
 
         private void AddResult(JObject message, List<BackendEvent> events)
@@ -280,6 +342,8 @@ namespace Parley.Core.Claude
                 events.Add(report);
             }
         }
+
+        private sealed record ToolObservation(string Parent, string MessageId, string Name, bool Authoritative);
 
         private sealed record BlockKey(string Parent, string MessageId, int Index);
 

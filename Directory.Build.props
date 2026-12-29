@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
     <EnableSourceLink>false</EnableSourceLink>
-    <Version>0.8.1</Version>
+    <Version>0.8.2</Version>
   </PropertyGroup>
 </Project>

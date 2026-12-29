@@ -32,6 +32,12 @@ An approval publishes `ApprovalRequested` and waits for the host decision. It pu
 
 Codex publishes ordered plan snapshots as `CodexPlanUpdated`. A successfully completed native plan turn with a final plan requests `ExitPlanMode` through the host. The call has `IsPlanReview` set and carries the final text as `plan` in its arguments. Hosts can start a separate turn after the original turn finishes. Approval grants no additional tool permissions in the original turn.
 
+Claude reports `ToolInputSnapshot` when a final assistant tool block provides authoritative arguments for an already-started call. Replace the accumulated arguments for that exact `CallId`; do not append the snapshot as another delta. `ToolCompleted.StructuredResultJson` is optional structured JSON from an unambiguous successful top-level Claude task tool result, separate from the ordinary model-facing `Result`. Other providers and older sessions may omit it.
+
+A native Claude plan approval emits `PermissionModeApplied` only after the allow response containing the Manual or Accept Edits mode change has actually been sent to the CLI. It is a live notification for the host's permission selector, not a historical permission replay or a claim that a separate restart has succeeded. Denials, unsuccessful writes, cancelled approvals and Bypass Permissions restart requests do not emit it.
+
+OpenAI-compatible adapters emit `PlanModeResponseReported` for a bounded, nonempty final tool-free response of a successful Plan-mode turn. Treat this as proposed plan text, not a synthesized task list or approval request. Stage the event for its owning turn and promote it only after `TurnFinished` reports `Completed`; a cancellation can occur after a completed model round was recorded.
+
 `ISecretStore` is implemented by hosts using Windows Credential Manager, macOS Keychain or libsecret. A missing entry returns null. Secret values stay outside turns, events, project files and logs. `IFileSystem` and `IProcessRunner` establish platform seams. The stream caller owns an opened file and each process owns its redirected streams. Process environment entries override inherited values, with null indicating removal. Process disposal releases owned resources and terminates the child if it is still running.
 
 Run the included reference backend with `dotnet run --project src/Parley.Console -- hello`. Pass `--approve` before the prompt to allow the reference tool. The tool displays the result of a single approval decision.
