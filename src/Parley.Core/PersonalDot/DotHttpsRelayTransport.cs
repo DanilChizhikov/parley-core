@@ -32,7 +32,7 @@ namespace Parley.Core.PersonalDot
             DotBounds.Request(submission!.Request);
             DotBounds.Connection(submission.Connection, submission.Request.Identity.Scope);
             using var request = CreateRequest(submission.Connection, "requests", DotWire.WriteRequest(submission.Request));
-            var bytes = await SendAsync(request, submission.Connection.CredentialReference, cancellationToken).ConfigureAwait(false);
+            var bytes = await SendAsync(request, submission.Connection, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             var receipt = DotWire.ReadReceipt(bytes, submission.Request.Identity);
             cancellationToken.ThrowIfCancellationRequested();
@@ -45,7 +45,7 @@ namespace Parley.Core.PersonalDot
             DotBounds.Cursor(poll!.Cursor);
             DotBounds.Connection(poll.Connection, poll.Cursor.Scope);
             using var request = CreateRequest(poll.Connection, "events/read", DotWire.WritePoll(poll.Cursor));
-            var bytes = await SendAsync(request, poll.Connection.CredentialReference, cancellationToken).ConfigureAwait(false);
+            var bytes = await SendAsync(request, poll.Connection, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             var page = DotWire.ReadPage(bytes, poll.Cursor);
             cancellationToken.ThrowIfCancellationRequested();
@@ -63,7 +63,7 @@ namespace Parley.Core.PersonalDot
             return request;
         }
 
-        private async ValueTask<byte[]> SendAsync(HttpRequestMessage request, string credentialReference, CancellationToken caller)
+        private async ValueTask<byte[]> SendAsync(HttpRequestMessage request, DotConnection connection, CancellationToken caller)
         {
             caller.ThrowIfCancellationRequested();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(caller);
@@ -71,10 +71,14 @@ namespace Parley.Core.PersonalDot
             var token = timeout.Token;
             try
             {
-                var credential = await ReadCredentialAsync(credentialReference, token).ConfigureAwait(false);
+                var credential = await ReadCredentialAsync(connection.CredentialReference, token).ConfigureAwait(false);
                 caller.ThrowIfCancellationRequested();
                 token.ThrowIfCancellationRequested();
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", credential);
+                var authorization = new AuthenticationHeaderValue("Bearer", credential);
+                if (string.Equals(connection.BearerHeaderName, "Authorization", StringComparison.OrdinalIgnoreCase))
+                    request.Headers.Authorization = authorization;
+                else if (!request.Headers.TryAddWithoutValidation(connection.BearerHeaderName, authorization.ToString()))
+                    throw new DotRelayException(DotRelayFailure.InvalidInput);
                 caller.ThrowIfCancellationRequested();
                 token.ThrowIfCancellationRequested();
                 using var response = await _http.SendAsync(request, token).ConfigureAwait(false);

@@ -57,6 +57,56 @@ public sealed class DotHttpsRelayTests
     }
 
     [TestMethod]
+    public async Task ConfiguredCustomBearerHeaderIsExclusiveAndBoundToExactHttpsRoutes()
+    {
+        var fixture = new Fixture();
+        const string header = "Fixture-Relay-Authorization";
+        var connection = fixture.Submission.Connection with { BearerHeaderName = header };
+        using var handler = new Handler(async (message, token) =>
+        {
+            Assert.IsNull(message.Headers.Authorization);
+            Assert.IsTrue(message.Headers.TryGetValues(header, out var values));
+            CollectionAssert.AreEqual(new[] { "Bearer synthetic-token" }, System.Linq.Enumerable.ToArray(values!));
+            Assert.AreEqual("relay.invalid", message.RequestUri!.Host);
+            var body = await message.Content!.ReadAsStringAsync(token);
+            Assert.IsFalse(body.Contains("synthetic-token", StringComparison.Ordinal));
+            Assert.IsFalse(body.Contains(header, StringComparison.Ordinal));
+            return Response(message, message.RequestUri.AbsolutePath.EndsWith("/requests", StringComparison.Ordinal) ? fixture.Receipt() : fixture.Page(fixture.Reply(1)));
+        });
+        using var invoker = new HttpMessageInvoker(handler, false);
+        using var relay = new DotHttpsRelayTransport(invoker, fixture.Secrets);
+        var receipt = await relay.EnqueueAsync(fixture.Submission with { Connection = connection }, default);
+        Assert.AreEqual(fixture.Submission.Request.Identity, receipt.Identity);
+        var page = await relay.ReadEventsAsync(new DotPoll(connection, fixture.Cursor), default);
+        Assert.HasCount(1, page.Events);
+        Assert.AreEqual(2, handler.Calls);
+        Assert.AreEqual(2, fixture.Secrets.Reads);
+    }
+
+    [TestMethod]
+    public async Task InvalidCustomBearerHeaderFailsBeforeVaultOrWireAndOldJsonDefaultsStandard()
+    {
+        var fixture = new Fixture();
+        var wire = JObject.FromObject(fixture.Submission.Connection);
+        wire.Remove(nameof(DotConnection.BearerHeaderName));
+        var restored = wire.ToObject<DotConnection>();
+        Assert.AreEqual("Authorization", restored!.BearerHeaderName);
+        Assert.AreEqual(fixture.Submission.Connection, restored);
+        using var handler = new Handler((message, _) => Task.FromResult(Response(message, fixture.Receipt())));
+        using var invoker = new HttpMessageInvoker(handler, false);
+        using var transport = new DotHttpsRelayTransport(invoker, fixture.Secrets);
+        string[] invalid = ["Proxy-Authorization", "HOST", "Cookie", "X Authorization", "X\r\n-Authorization", "é-Authorization", "-Authorization", new string('x', 64) + "-Authorization"];
+        for (var i = 0; i < invalid.Length; i++)
+        {
+            var connection = fixture.Submission.Connection with { BearerHeaderName = invalid[i] };
+            await Failure(DotRelayFailure.InvalidInput, () => transport.EnqueueAsync(fixture.Submission with { Connection = connection }, default).AsTask());
+            await Failure(DotRelayFailure.InvalidInput, () => transport.ReadEventsAsync(new DotPoll(connection, fixture.Cursor), default).AsTask());
+        }
+        Assert.AreEqual(0, fixture.Secrets.Reads);
+        Assert.AreEqual(0, handler.Calls);
+    }
+
+    [TestMethod]
     public async Task RejectsUnsafeEndpointCredentialAndRedirectWithoutSendingAgain()
     {
         var fixture = new Fixture();

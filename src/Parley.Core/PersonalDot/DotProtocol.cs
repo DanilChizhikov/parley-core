@@ -7,7 +7,10 @@ namespace Parley.Core.PersonalDot
 
     public sealed record DotIdentity(DotScope Scope, Guid RequestId, Guid AttemptId);
 
-    public sealed record DotConnection(Guid Revision, Uri RelayEndpoint, string CredentialReference);
+    public sealed record DotConnection(Guid Revision, Uri RelayEndpoint, string CredentialReference)
+    {
+        public string BearerHeaderName { get; init; } = "Authorization";
+    }
 
     public sealed record DotRequest(DotIdentity Identity, string Prompt);
 

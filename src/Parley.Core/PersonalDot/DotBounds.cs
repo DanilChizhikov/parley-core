@@ -41,8 +41,23 @@ namespace Parley.Core.PersonalDot
                 connection.RelayEndpoint is { IsAbsoluteUri: true } uri && uri.Scheme == Uri.UriSchemeHttps &&
                 uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
                 uri.AbsoluteUri.Length <= 2048 && uri.AbsolutePath.EndsWith("/", StringComparison.Ordinal) &&
-                ValidText(connection.CredentialReference, 256));
+                ValidText(connection.CredentialReference, 256) && ValidBearerHeader(connection.BearerHeaderName));
         }
+
+        internal static bool ValidBearerHeader(string? name)
+        {
+            if (string.Equals(name, "Authorization", StringComparison.OrdinalIgnoreCase)) return true;
+            if (name is null || name.Length > 64 || !name.EndsWith("-Authorization", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "Proxy-Authorization", StringComparison.OrdinalIgnoreCase) || !IsAsciiLetter(name[0])) return false;
+            for (var i = 1; i < name.Length; i++)
+            {
+                var c = name[i];
+                if (!IsAsciiLetter(c) && c is not (>= '0' and <= '9' or '-')) return false;
+            }
+            return true;
+        }
+
+        private static bool IsAsciiLetter(char c) => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
 
         internal static void Request(DotRequest request)
         {

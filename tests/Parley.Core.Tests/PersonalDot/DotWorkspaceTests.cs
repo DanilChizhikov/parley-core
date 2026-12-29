@@ -75,6 +75,8 @@ public sealed class DotWorkspaceTests
         var request = fixture.Request();
         var stale = request with { Connection = fixture.Connection with { RelayEndpoint = new Uri("https://other.invalid/v1/") } };
         await Fails(DotRelayFailure.AuthorityLost, () => fixture.Workspace.SendAsync(stale, default).AsTask());
+        var changedHeader = request with { Connection = fixture.Connection with { BearerHeaderName = "Fixture-Authorization" } };
+        await Fails(DotRelayFailure.AuthorityLost, () => fixture.Workspace.SendAsync(changedHeader, default).AsTask());
         fixture.Store.RejectNext = true;
         await Fails(DotRelayFailure.Conflict, () => fixture.Workspace.SendAsync(request, default).AsTask());
         Assert.AreEqual(0, fixture.Relay.Sends);
