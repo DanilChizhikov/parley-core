@@ -683,6 +683,43 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow(PermissionMode.Manual, true, false, false, true)]
+    [DataRow(PermissionMode.AcceptEdits, true, false, false, true)]
+    [DataRow(PermissionMode.Manual, false, false, false, false)]
+    [DataRow(PermissionMode.AcceptEdits, true, true, false, false)]
+    [DataRow(PermissionMode.BypassPermissions, true, false, false, false)]
+    [DataRow(PermissionMode.AcceptEdits, true, false, true, false)]
+    public async Task NativePlanModeAppliedOnlyAfterSuccessfulAllowWire(PermissionMode selected, bool allowed,
+        bool invalidInput, bool failWire, bool expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.Control = new ToolCall("review", "ExitPlanMode", """{"plan":"Fix"}""");
+        runner.Process.FailPlanResponseWrite = failWire;
+        var decision = new ApprovalDecision(allowed, invalidInput ? "{invalid" : null) { ApprovedMode = selected };
+        var host = new ReplayHost { Decision = decision };
+        var options = new ClaudeOptions("claude") { UseNativeToolPolicy = true };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("claude");
+        await using var session = new AgentSession(backend, host, stored.Owner.CreateBinding());
+        var request = stored.Turn("test", ToolEffect.Read, PermissionMode.Plan);
+
+        await session.RunTurnAsync(request, deadline.Token);
+
+        var applied = host.Events.OfType<BackendEventReceived>().Select(message => message.Event).OfType<PermissionModeApplied>().ToArray();
+        Assert.AreEqual(expected ? 1 : 0, applied.Length);
+        if (expected)
+        {
+            Assert.AreEqual(selected, applied[0].Mode);
+            Assert.AreEqual("allow", (string?)runner.Process.ControlResponse?["behavior"]);
+            Assert.AreEqual(selected == PermissionMode.Manual ? "default" : "acceptEdits",
+                (string?)runner.Process.ControlResponse?["updatedPermissions"]?[0]?["mode"]);
+        }
+
+        Assert.AreEqual(failWire, runner.Process.PlanResponseWriteFailed);
+    }
+
+    [TestMethod]
     public async Task ReviewModeRequiresApprovalAndBypassEndsThePlanningProcess()
     {
         var call = new ToolCall("review", "ExitPlanMode", """{"plan":"Fix"}""");
@@ -963,6 +1000,10 @@ public sealed class ClaudeCodeTests
 
         public bool ApprovePlanThenTool { get; set; }
 
+        public bool FailPlanResponseWrite { get; set; }
+
+        public bool PlanResponseWriteFailed { get; private set; }
+
         public string? PlanPermission { get; private set; }
 
         public JArray? Catalog { get; private set; }
@@ -1047,7 +1088,14 @@ public sealed class ClaudeCodeTests
             }
             else if ((string?)command["response"]?["request_id"] == "control")
             {
-                ControlResponse = (JObject?)command["response"]?["response"];
+                var response = (JObject?)command["response"]?["response"];
+                if (FailPlanResponseWrite && !PlanResponseWriteFailed && (string?)response?["behavior"] == "allow")
+                {
+                    PlanResponseWriteFailed = true;
+                    throw new IOException("Synthetic permission response write failure.");
+                }
+
+                ControlResponse = response;
                 _output.Send(ControlResult);
             }
             else if ((string?)command["type"] == "user")
