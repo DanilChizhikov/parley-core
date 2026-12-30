@@ -1,6 +1,6 @@
-# Personal Dot transport (Core phase 1)
+# Personal Dot transport (experimental)
 
-The `Parley.Core.PersonalDot` namespace is an additive, transport-neutral contract for a personal assistant conversation. It is separate from project agent sessions, MCP, and backend permission modes. No Desktop or Unity UI is registered by this library and the protocol does not imply connectivity to any specific service. A host must implement the relay and workspace adapters; this is not a public API of ChatGPT or a direct Dot API.
+The `Parley.Core.PersonalDot` namespace is an experimental, additive, transport-neutral contract for a personal assistant conversation. It is separate from project agent sessions, MCP, and backend permission modes. No Desktop or Unity UI is registered by this library and the protocol does not imply connectivity to any specific service. A host must implement the relay and workspace adapters; this is not a public API of ChatGPT or a direct Dot API.
 
 ## Host contract
 
@@ -19,4 +19,4 @@ The base URI is configurable; these are relative route names for the **host-defi
 - `requests`: request `{version:1, identity:{scope:{conversationId,connectionRevision,generation},requestId,attemptId}, prompt}`; accepted response `{version:1,identity,receiptId}`. The service must treat the attempt as a unique idempotency identity, but Core never assumes replay is safe.
 - `events/read`: request `{version:1,scope,after}` where `after` is the exact last committed sequence (0 for empty). Response `{version:1,scope,after,events:[...]}`. An event includes `identity,eventId,sequence,kind` and either `text` (`progress`/terminal `reply`) or `nodes` (`report`). Nodes contain `id,parentId,label,status` (`pending`, `running`, `completed`, `failed`); a root has explicit `parentId:null`. The relay must authenticate upstream evidence, preserve the exact identities, and never manufacture reports or responses. HTTPS authenticates the configured relay, not an independent upstream Dot signature.
 
-No real relay, credential configuration, production endpoint, direct Dot connection, email delivery, or host app migration is included in phase 1. The deterministic tests use synthetic credentials, a fake HTTP handler, and injected workspace stores, including an isolated file-backed reopen fixture.
+Core does not provision a relay, configure credentials, provide a production endpoint or direct Dot connection, deliver email, or migrate host applications. The deterministic tests use synthetic credentials, a fake HTTP handler, and injected workspace stores, including an isolated file-backed reopen fixture.

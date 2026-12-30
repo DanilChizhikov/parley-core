@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.0] - 2026-12-30
+
+### Added
+
+- Experimental `Parley.Core.PersonalDot` contracts let hosts implement separate personal assistant conversations using an explicitly configured relay and host-owned durable workspace storage. Conversation, connection revision and generation identities are independent of coding sessions.
+- `DotWorkspace` records an uncertain request before submission, prevents automatic resend, and accepts only matching, ordered relay events. Hosts can display relayed progress, terminal replies and task reports, and explicitly archive retained events without resetting the durable cursor.
+- `DotHttpsRelayTransport` provides a reference HTTPS implementation with bounded request and response data, strict TLS validation, no automatic redirects or retries, and credential references. Hosts can explicitly configure a supported custom bearer header or use the standard `Authorization` header.
+
+The Personal Dot contract is experimental and requires a host-provided trusted relay and workspace persistence. Core does not supply a direct ChatGPT or Dot API, service endpoint, credentials, or a Desktop or Unity interface.
+
+### Changed
+
+- Release preparation reads the newest dated changelog entry, and GitHub release descriptions include the actual NuGet package download, SHA-256 checksum, selected changelog and comparison with the preceding version when available.
+
 ## [0.8.2] - 2026-12-29
 
 ### Fixed
