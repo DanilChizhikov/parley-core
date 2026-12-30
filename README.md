@@ -81,7 +81,10 @@ Put project MCP configuration in `.parley/mcp.json` and opt in with `--mcp` for 
 ## Embedding Parley Core
 
 - **.NET.** Add a project reference to `src/Parley.Core/Parley.Core.csproj` from a checkout. The release workflow publishes versioned `Parley.Core` packages as [GitHub Releases](https://github.com/DanilChizhikov/parley-core/releases) assets. To consume a release package, place its `.nupkg` in a local NuGet source and reference that version in your project.
+
 - **Unity 6000.0.** Build the solution in Release and import `src/Parley.Core/bin/Release/netstandard2.1/Parley.Core.dll` into the Unity project. Set the API Compatibility Level to .NET Standard 2.1 and include `com.unity.nuget.newtonsoft-json`. See the [compatibility guide](docs/api-compatibility.md) for dependency versions and the public API contract.
+
+For maintainers: commit the next dated `## [X.Y.Z] - YYYY-MM-DD` entry in [CHANGELOG.md](CHANGELOG.md), then run **release-start** from master with source develop (or master for a hotfix). The workflow derives the package version and notes from that entry, opens the release PR, and publishes the final download link, artifact SHA-256 and changelog after merge and successful CI.
 
 Pass an `IAgentBackend` and your `ISessionHost` to `AgentSession`. The host receives session events and answers approval requests. The session owns backend disposal and runs one turn at a time.
 
