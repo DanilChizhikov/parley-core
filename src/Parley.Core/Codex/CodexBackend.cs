@@ -23,7 +23,9 @@ namespace Parley.Core.Codex
         public CodexBackend(IProcessRunner runner, CodexOptions options)
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
-            _process = new CodexProcess(runner, options);
+            if (options.AdditionalWritableRoots.Count > 0)
+                _options = options with { AdditionalWritableRoots = options.AdditionalWritableRoots.ToArray() };
+            _process = new CodexProcess(runner, _options);
         }
 
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
@@ -54,6 +56,7 @@ namespace Parley.Core.Codex
                 await policy.ValidateTurnAsync(request, cancellationToken).ConfigureAwait(false);
             }
 
+            var folders = WritableRoots(request);
             var fork = request.Session.ForkBackendSessionId;
             if (fork is not null && (string.IsNullOrWhiteSpace(fork) || request.Session.BackendSessionId is not null ||
                 (policy is not null && !nativePolicy) || _previous?.Id == request.Session.Id))
@@ -112,7 +115,7 @@ namespace Parley.Core.Codex
                 }
 
                 var model = _options.Model ?? (string?)response["model"];
-                var parameters = TurnParameters(request, (threadId!, model, governance is not null));
+                var parameters = TurnParameters(request, (threadId!, model, governance is not null), folders);
                 if (started.IsPending)
                 {
                     var persistentSink = (TurnSink)sink;
@@ -436,7 +439,39 @@ namespace Parley.Core.Codex
                 : null;
         }
 
-        private JObject TurnParameters(TurnRequest request, (string ThreadId, string? Model, bool Governed) thread)
+        private JArray? WritableRoots(TurnRequest request)
+        {
+            var folders = _options.AdditionalWritableRoots;
+            if (!_options.UseNativeToolPolicy || request.Mode != PermissionMode.AcceptEdits || folders.Count == 0)
+                return null;
+
+            var policy = request.ToolPolicy!;
+            var roots = new JArray();
+            var comparer = policy.Access.FileSystem.PathComparison == StringComparison.OrdinalIgnoreCase
+                ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var seen = new HashSet<string>(comparer);
+            try
+            {
+                var primary = policy.Paths.CanonicalDirectory(request.Session.WorkingDirectory);
+                seen.Add(primary);
+                for (var index = 0; index < folders.Count; index++)
+                {
+                    var path = policy.Paths.CanonicalDirectory(folders[index]);
+                    if (path == Path.GetPathRoot(path))
+                        throw new ArgumentException("A workspace folder cannot be a filesystem root.");
+                    if (seen.Add(path))
+                        roots.Add(path);
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                throw new AgentBackendException("codex_workspace_folder_invalid", "Select existing absolute workspace folders without links.");
+            }
+
+            return roots;
+        }
+
+        private JObject TurnParameters(TurnRequest request, (string ThreadId, string? Model, bool Governed) thread, JArray? folders)
         {
             var mode = request.Mode;
             var governed = thread.Governed;
@@ -445,7 +480,7 @@ namespace Parley.Core.Codex
             if (!governed && mode == PermissionMode.AcceptEdits)
             {
                 sandbox["type"] = "workspaceWrite";
-                sandbox["writableRoots"] = new JArray();
+                sandbox["writableRoots"] = folders ?? new JArray();
                 sandbox["excludeTmpdirEnvVar"] = true;
                 sandbox["excludeSlashTmp"] = true;
             }
