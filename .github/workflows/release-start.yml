@@ -3,11 +3,6 @@ name: release-start
 on:
   workflow_dispatch:
     inputs:
-      bump:
-        description: Version part to bump
-        type: choice
-        options: [patch, minor, major]
-        default: minor
       source:
         description: Base branch (master = hotfix)
         type: choice
@@ -41,61 +36,32 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
 
-      - name: Bump version
+      - name: Verify source branch includes master
+        run: |
+          if ! git show-ref --verify --quiet refs/remotes/origin/master; then
+            git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" HEAD ||
+            ! git merge-base --is-ancestor refs/remotes/origin/master HEAD; then
+            echo "::error::Merge current master into develop before starting a release."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Prepare release from changelog
         id: version
         run: |
-          props=Directory.Build.props
-          if [[ ! -f "$props" || ! -f src/Parley.Core/Parley.Core.csproj ]]; then
-            echo "::error::The source branch needs the Parley Core project before it can release."
-            exit 1
-          fi
-
-          current=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' "$props")
-          initial=false
-          if [[ -z "$current" && "$SOURCE" == develop ]] && ! grep -q '<Version>' "$props"; then
-            current=0.0.0
-            initial=true
-          fi
-          if [[ ! "$current" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Expected one major.minor.patch version in $props."
-            exit 1
-          fi
-
-          IFS=. read -r major minor patch <<< "$current"
-          case "$BUMP" in
-            major) major=$((major + 1)); minor=0; patch=0 ;;
-            minor) minor=$((minor + 1)); patch=0 ;;
-            patch) patch=$((patch + 1)) ;;
-            *) echo "::error::Unsupported version bump."; exit 1 ;;
-          esac
-          version="$major.$minor.$patch"
+          version=$(node .github/release-tools/version.cjs start "" "$RUNNER_TEMP/changelog.md")
           prefix=release
           if [[ "$SOURCE" == master ]]; then prefix=hotfix; fi
-          branch="$prefix/$version"
-
-          if git show-ref --verify --quiet "refs/tags/$version"; then
-            echo "::error::Tag $version already exists."
-            exit 1
-          fi
-          if [[ "$initial" == true ]]; then
-            awk -v version="$version" '
-              { print }
-              !inserted && /<PropertyGroup>/ {
-                print "    <Version>" version "</Version>"
-                inserted = 1
-              }
-            ' "$props" > "$props.release"
-          else
-            sed "s:<Version>[^<]*</Version>:<Version>$version</Version>:" "$props" > "$props.release"
-          fi
-          grep -Fq "<Version>$version</Version>" "$props.release"
-          mv "$props.release" "$props"
           {
             echo "version=$version"
-            echo "branch=$branch"
+            echo "branch=$prefix/$version"
           } >> "$GITHUB_OUTPUT"
         env:
-          BUMP: ${{ inputs.bump }}
           SOURCE: ${{ inputs.source }}
 
       - name: Push release branch
@@ -117,7 +83,7 @@ jobs:
           git config user.email "$GITHUB_ACTOR_ID+$GITHUB_ACTOR@users.noreply.github.com"
           git switch -c "$BRANCH"
           git add Directory.Build.props
-          git commit -m "updated version to $VERSION"
+          git commit --allow-empty -m "updated version to $VERSION"
           git push origin "HEAD:refs/heads/$BRANCH"
         env:
           BRANCH: ${{ steps.version.outputs.branch }}
@@ -129,7 +95,7 @@ jobs:
           if [[ -z "$pr_url" ]]; then
             pr_url=$(gh pr create --base master --head "$BRANCH" \
               --title "release $VERSION" \
-              --body "Release $VERSION from $SOURCE. Use a merge commit to publish the Parley.Core package and preserve branch history.")
+              --body-file "$RUNNER_TEMP/changelog.md")
           fi
           echo "$pr_url" >> "$GITHUB_STEP_SUMMARY"
         env:

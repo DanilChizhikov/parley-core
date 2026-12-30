@@ -25,5 +25,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Test issue status workflow
-        run: node --test tests/workflow/issue-status.test.cjs
+      - name: Test workflows
+        run: node --test tests/workflow/*.test.cjs

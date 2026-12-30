@@ -29,17 +29,17 @@ jobs:
       - uses: actions/checkout@v6.0.3
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
 
       - name: Read release version
         id: version
         run: |
-          version=$(sed -n 's:.*<Version>\([^<]*\)</Version>.*:\1:p' Directory.Build.props)
-          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ||
-                "${HEAD_REF#*/}" != "$version" ]]; then
-            echo "::error::The version in Directory.Build.props must match the release branch."
-            exit 1
-          fi
+          version=$(node .github/release-tools/version.cjs stable "$HEAD_REF" "$RUNNER_TEMP/changelog.md")
           echo "version=$version" >> "$GITHUB_OUTPUT"
         env:
           HEAD_REF: ${{ github.head_ref }}
@@ -69,13 +69,16 @@ jobs:
         run: |
           dotnet pack src/Parley.Core/Parley.Core.csproj --configuration Release --output dist
           test -s "dist/Parley.Core.$VERSION.nupkg"
+          cp "$RUNNER_TEMP/changelog.md" dist/changelog.md
         env:
           VERSION: ${{ steps.version.outputs.version }}
 
       - uses: actions/upload-artifact@v4
         with:
           name: parley-core-package
-          path: dist/Parley.Core.${{ steps.version.outputs.version }}.nupkg
+          path: |
+            dist/Parley.Core.${{ steps.version.outputs.version }}.nupkg
+            dist/changelog.md
           if-no-files-found: error
           overwrite: true
 
@@ -85,6 +88,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
       - uses: actions/download-artifact@v4
         with:
           name: parley-core-package
@@ -94,6 +107,9 @@ jobs:
         run: |
           asset="Parley.Core.$VERSION.nupkg"
           test -s "dist/$asset"
+          test "$(node .github/release-tools/version.cjs stable "$HEAD_REF" "$RUNNER_TEMP/changelog.md")" = "$VERSION"
+          cmp "$RUNNER_TEMP/changelog.md" dist/changelog.md
+          node .github/release-tools/notes.cjs "$GITHUB_REPOSITORY" "$VERSION" dist/changelog.md "dist/$asset" "$RUNNER_TEMP/notes.md"
 
           tag_sha=
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>tag-error; then
@@ -108,10 +124,19 @@ jobs:
           fi
 
           if release=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" \
-              --json isDraft,targetCommitish,assets); then
+              --json isDraft,isPrerelease,name,targetCommitish,assets 2>release-error); then
             if [[ "$(jq -r .isDraft <<< "$release")" == false ]]; then
               if [[ "$tag_sha" == "$SHA" ]] &&
-                jq -e --arg asset "$asset" '.assets | any(.name == $asset and .size > 0)' <<< "$release" >/dev/null; then
+                jq -e --arg asset "$asset" '.isPrerelease == false and (.assets | length) == 1 and all(.assets[]; .name == $asset and .size > 0)' <<< "$release" >/dev/null; then
+                recovered=$(mktemp -d)
+                trap 'rm -rf "$recovered"' EXIT
+                node .github/release-tools/verify-upload.cjs "$GITHUB_REPOSITORY" "$VERSION" --published "$recovered/release" "dist/$asset"
+                node .github/release-tools/notes.cjs "$GITHUB_REPOSITORY" "$VERSION" dist/changelog.md \
+                  "$recovered/release/dist/$asset" "$recovered/expected.md"
+                if ! cmp -s "$recovered/expected.md" "$recovered/release/body.md"; then
+                  echo "::error::Published release description differs from the selected changelog and verified published package."
+                  exit 1
+                fi
                 echo "Release $VERSION already published."
                 exit 0
               fi
@@ -122,14 +147,24 @@ jobs:
               echo "::error::Draft release $VERSION targets a different commit."
               exit 1
             fi
-            gh release upload "$VERSION" "dist/$asset" --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$VERSION" --draft=false --repo "$GITHUB_REPOSITORY"
+            jq -e --arg asset "$asset" 'all(.assets[]; .name == $asset)' <<< "$release" >/dev/null
+          elif grep -Fxq 'release not found' release-error; then
+            gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --draft \
+              --target "$SHA" --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
           else
-            gh release create "$VERSION" "dist/$asset" --repo "$GITHUB_REPOSITORY" \
-              --target "$SHA" --title "$VERSION" --generate-notes
+            cat release-error >&2
+            exit 1
           fi
+          gh release edit "$VERSION" --title "$VERSION" --prerelease=false --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+          gh release upload "$VERSION" "dist/$asset" --clobber --repo "$GITHUB_REPOSITORY"
+          node .github/release-tools/verify-upload.cjs "$GITHUB_REPOSITORY" "$VERSION" "$RUNNER_TEMP/notes.md" "dist/$asset"
+          gh release edit "$VERSION" --draft=false --prerelease=false --repo "$GITHUB_REPOSITORY"
+          published=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,name)
+          jq -e --arg tag "$VERSION" '.isDraft == false and .isPrerelease == false and .name == $tag' <<< "$published" >/dev/null
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$VERSION" --jq .sha)" = "$SHA"
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
           VERSION: ${{ needs.pack.outputs.version }}
           SHA: ${{ github.event.pull_request.merge_commit_sha }}
 
