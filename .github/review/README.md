@@ -1,44 +1,49 @@
-# Ревью pull request
+# Pull request review
 
-Готовый PR проверяется автоматически при открытии и выходе из draft через FreeLLM API. Автор автоматического запуска должен иметь права `write`, `maintain` или `admin`. После новых коммитов ревью запускается командой в новом комментарии.
+A ready PR is reviewed automatically when it opens or leaves draft status through the FreeLLM API. The actor triggering the automatic run must have `write`, `maintain` or `admin` access. After new commits, trigger a review by posting a command in a new comment.
 
-| Команда | Провайдер | Режим |
+| Command | Provider | Mode |
 | --- | --- | --- |
-| `/review` | DeepSeek | Первичное ревью |
-| `/free-review` | FreeLLM | Первичное ревью |
-| `/review-retry` | DeepSeek | Проверка исправлений по прошлому отчёту |
-| `/free-review-retry` | FreeLLM | Проверка исправлений по прошлому отчёту |
+| `/review` | DeepSeek | Initial review |
+| `/free-review` | FreeLLM | Initial review |
+| `/review-retry` | DeepSeek | Re-review of fixes against the previous report |
+| `/free-review-retry` | FreeLLM | Re-review of fixes against the previous report |
 
-Команда должна составлять весь комментарий без пробелов, дополнительного текста и перевода строки. Принимаются только комментарии пользователей с правами `write`, `maintain` или `admin`. Старые команды с `@` не поддерживаются.
+The command must be the entire comment, without spaces, additional text or a newline. Only users with `write`, `maintain` or `admin` access may trigger it. Legacy commands beginning with `@` are not supported.
 
-Генерация и проверка замечаний используют выбранного провайдера. Переключения между FreeLLM и DeepSeek нет. При ошибке конфигурации или API запуск завершается ошибкой и публикует причину без успешного отчёта. FreeLLM повторяет временные сетевые ошибки и HTTP 429/502/503/504 до трёх раз; DeepSeek не повторяет запросы автоматически.
+Generation and validation of findings use the selected provider. There is no fallback between FreeLLM and DeepSeek. If configuration or an API call fails, the run fails and reports the reason without publishing a successful report. FreeLLM retries temporary network errors and HTTP 429/502/503/504 up to three times; DeepSeek does not retry requests automatically.
 
-Отчёт публикуется комментарием на русском. Найденные замечания проходят отдельную проверку перед публикацией; повторное ревью всегда проходит этот этап и учитывает ответы автора PR и инициатора команды после предыдущего отчёта. Повторное ревью можно выполнить другим провайдером. Слияние PR выполняется вручную.
+The report is published as a comment in Russian. Findings undergo independent validation before publication. Re-reviews always undergo this step and consider the replies of the PR author and the command initiator since the previous report. A different provider may perform the re-review. PRs are merged manually.
 
-## Настройка GitHub
+## Documentation language
 
-Workflow и файлы `.github/review/` должны находиться в default branch репозитория. Обработчик, промпты, [контекст проекта](context.md) и [правила кода](rules.md) загружаются из этой ветки. Код PR читается через Git без checkout и выполнения. Каталог `.agents/` для работы не нужен.
+Write repository documentation, changelogs and non-protocol review instructions in English. Preserve literal strings required by an output contract, localization resources and test fixtures. The automated reviewer still publishes reports in Russian; its fixed Russian headers, status labels and messages are protocol literals and must not be translated independently of the review implementation.
+
+
+## GitHub configuration
+
+The workflow and files under `.github/review/` must be in the repository's default branch. The handler, prompts, [project context](context.md) and [code rules](rules.md) are loaded from that branch. PR code is read through Git without checking it out or executing it. The `.agents/` directory is not required to run the review.
 
 Repository secrets:
 
-- `FREELLMAPI_URL` — базовый URL совместимого API без `/chat/completions`, например `https://example.com/v1`.
-- `FREELLMAPI_TOKEN` — токен FreeLLM API. Вместе с URL требуется для автоматического запуска и free-команд.
-- `DEEPSEEK_PR_REVIEW_TOKEN` — токен DeepSeek API для `/review` и `/review-retry`.
+- `FREELLMAPI_URL` — the compatible API base URL without `/chat/completions`, for example `https://example.com/v1`.
+- `FREELLMAPI_TOKEN` — the FreeLLM API token. Both the token and URL are required for automatic runs and FreeLLM commands.
+- `DEEPSEEK_PR_REVIEW_TOKEN` — the DeepSeek API token for `/review` and `/review-retry`.
 
-Repository variables, необязательные:
+Optional repository variables:
 
-- `FREELLMAPI_MODEL` — модель FreeLLM, по умолчанию `auto`.
-- `DEEPSEEK_PR_REVIEW_MODEL` — модель DeepSeek, по умолчанию `deepseek-flash`.
-- `DEEPSEEK_PR_REVIEW_EFFORT` — значение `reasoning_effort` DeepSeek, по умолчанию `medium`.
+- `FREELLMAPI_MODEL` — the FreeLLM model, defaulting to `auto`.
+- `DEEPSEEK_PR_REVIEW_MODEL` — the DeepSeek model, defaulting to `deepseek-flash`.
+- `DEEPSEEK_PR_REVIEW_EFFORT` — the DeepSeek `reasoning_effort` value, defaulting to `medium`.
 
-Каждому режиму нужна только его конфигурация. Отсутствие FreeLLM не включает DeepSeek при автоматическом запуске. Токены не хранятся в репозитории и не передаются в workflow тестов.
+Each mode requires only its own configuration. Missing FreeLLM configuration does not enable DeepSeek for automatic runs. Tokens are not stored in the repository or passed to the test workflow.
 
-## Проверка
+## Verification
 
-Из корня репозитория с Node.js 22:
+From the repository root, using Node.js 22:
 
 ```sh
 node --test .github/review/review.test.cjs
 ```
 
-Тесты используют заглушки GitHub и API провайдеров, не требуют токенов и сетевого доступа. Отдельный workflow запускает их для push и PR с изменениями ревью.
+The tests use GitHub and provider API mocks and require neither tokens nor network access. A dedicated workflow runs them on pushes and PRs that change the review system.

@@ -1,18 +1,18 @@
-# Контекст Parley Core
+# Parley Core context
 
-Parley Core — переносимая C#/.NET-библиотека движка агентов и сессий с эталонным консольным хостом. Публичный API версионируется по semver. Unity-плагин и десктопное приложение — отдельные хосты; библиотека не зависит от Unity, Avalonia или другого UI.
+Parley Core is a portable C#/.NET library for the agent and session engine, with a reference console host. Its public API follows semantic versioning. The Unity plugin and the desktop application are separate hosts; the library does not depend on Unity, Avalonia or any other UI.
 
-Границы и требования применяются к изменённой функциональности, а не требуют реализации всего перечисленного в каждом PR:
+The boundaries and requirements apply to the changed functionality; each PR is not expected to implement every item listed here:
 
-- Адаптеры бэкендов обеспечивают стриминг сообщений, вызовы инструментов, подтверждения и отмену. Конкретные инструменты и платформенные интеграции принадлежат хостам.
-- Доступ к файлам, процессам, секретам и хосту проходит через внедряемые абстракции. Секреты хранятся в OS keychain через ISecretStore; конфигурация содержит ссылки, а не значения секретов.
-- Сессии хранятся в `.parley/sessions/<guid>/`: `meta.json` с версией, cwd и capability snapshot, `messages.jsonl` в режиме append-only. История читается инкрементально; прерванная последняя запись не должна уничтожать предыдущие.
-- Lease обеспечивает одного активного писателя. Второй владелец читает историю; явный takeover лишает предыдущего владельца права записи. Взаимный подхват сессий между хостами отложен.
-- Политика разрешений исполняется в core. Full-auto требует worktree capability; путь не должен выходить из разрешённого каталога, включая переходы по ссылкам. Unity-инструменты требуют отдельного разрешения.
-- Таймауты, heartbeat/stalled, rate limit и кооперативная отмена должны передаваться хосту. Повторы допустимы для идемпотентных чтений и запросов модели, но не для команд и записи файлов.
-- MCP и скиллы объединяются по имени: проектная конфигурация переопределяет глобальную. MCP-процессы запускаются с cwd проекта или worktree.
-- Юнит-тесты и replay-проверки выполняются в обычном CI. Контрактные проверки реальных бэкендов блокируют релиз; replay-фикстуры обновляются вручную.
+- Backend adapters handle message streaming, tool calls, approvals and cancellation. Specific tools and platform integrations belong to the hosts.
+- File, process, secret and host access is provided through injected abstractions. Secrets are stored in the OS keychain through `ISecretStore`; configuration contains references rather than secret values.
+- Sessions are stored in `.parley/sessions/<guid>/`: `meta.json` contains the version, cwd and capability snapshot, and `messages.jsonl` is append-only. History is read incrementally; an interrupted final record must not destroy earlier records.
+- A lease ensures one active writer. A second owner reads history; an explicit takeover revokes the previous owner's write authority. Resuming sessions across different hosts is deferred.
+- Permission policy is enforced in Core. Full-auto requires worktree capability; paths must not escape the permitted directory, including through links. Unity tools require separate permission.
+- Timeouts, heartbeat/stalled states, rate limits and cooperative cancellation must be reported to the host. Retries are allowed for idempotent reads and model requests, but not for commands or file writes.
+- MCP and skills are merged by name: project configuration overrides global configuration. MCP processes run with the project or worktree as their cwd.
+- Unit and replay tests run in regular CI. Contract tests against real backends gate releases; replay fixtures are updated manually.
 
-Не навязывай библиотеке ASP.NET Core, EF Core, SQLite, PostgreSQL, CQRS, DDD или сетевую топологию без подтверждения в коде и конфигурации PR. Наличие таких технологий в общем чеклисте не означает, что проект их использует.
+Do not impose ASP.NET Core, EF Core, SQLite, PostgreSQL, CQRS, DDD or a network topology on the library without evidence in the PR's code and configuration. Listing these technologies in a general checklist does not establish that the project uses them.
 
-Проверяй совместимость публичных контрактов и целевых платформ по фактическим project-файлам, настройкам и вызывающему коду. Не придумывай конкретные версии .NET, схемы данных или гарантии, отсутствующие в предоставленном коде.
+Check compatibility of public contracts and target platforms against the actual project files, configuration and calling code. Do not invent specific .NET versions, data schemas or guarantees that are absent from the supplied code.
