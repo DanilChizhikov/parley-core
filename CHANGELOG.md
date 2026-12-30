@@ -57,7 +57,7 @@ The compatible `ToolInputSnapshot`, `ToolCompleted.StructuredResultJson`, `Permi
 - Changing the permission mode or passing a new but equivalent tool policy no longer restarts Claude. The mode is switched with `set_permission_mode`.
 - Cancelling a Claude turn interrupts it and keeps the process, unless the turn is force-stopped or does not close within the grace period. Pending tool approvals are answered with a denial so the CLI does not wait on them.
 
-## [0.5.1]
+## [0.5.1] - 2026-12-05
 
 ### Added
 
