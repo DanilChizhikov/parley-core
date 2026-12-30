@@ -1184,7 +1184,7 @@ test('реальные промпты загружают контекст и п�
     const instructions = previous ? 'retry.md' : 'review.md';
     const expected = [instructions, 'context.md', 'rules.md'].map(name => join(__dirname, name));
     assert.deepEqual(reads, expected);
-    assert.match(messages[0].content, /библиотека движка агентов и сессий/u);
+    assert.match(messages[0].content, /library for the agent and session engine/u);
     assert.match(messages[0].content, /Use string interpolation in log messages/u);
     assert.doesNotMatch(messages[0].content, /Important logs use interpolation instead/u);
     assert.ok(reads.every(path => !path.includes('.agents')));
@@ -1210,9 +1210,9 @@ test('конфигурация моделей переопределяется �
 
 test('инструкции проверки требуют отсева недоказанных замечаний и сохранения retry-статусов', () => {
   const messages = prompt({ baseRef: 'develop', base, head, files: [], draft: report() });
-  assert.match(messages[0].content, /Удаляй ложные замечания/);
-  assert.match(messages[0].content, /Не добавляй новые замечания/);
-  assert.match(messages[0].content, /сохрани статус каждого замечания/);
+  assert.match(messages[0].content, /Remove false findings and findings that cannot be proven from the available code/);
+  assert.match(messages[0].content, /Do not add new findings that were not present in the draft/);
+  assert.match(messages[0].content, /preserve the status of every finding from `previousReview`/);
   assert.equal(JSON.parse(messages[1].content).draftReview, report());
 });
 
