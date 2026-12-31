@@ -454,6 +454,72 @@ public sealed class CodexBackendTests
     }
 
     [TestMethod]
+    [DataRow(PermissionMode.AcceptEdits, true)]
+    [DataRow(PermissionMode.AcceptEdits, false)]
+    [DataRow(PermissionMode.Plan, true)]
+    [DataRow(PermissionMode.Manual, true)]
+    public async Task OnlyNativeEditTurnsIncludeSelectedFolders(PermissionMode mode, bool includeFolders)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var parent = Path.GetDirectoryName(stored.CodexHome)!;
+        var first = Directory.CreateDirectory(Path.Combine(parent, "Library A")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(parent, "Library B")).FullName;
+        string[] folders = includeFolders ? [first, second, first] : [];
+        var options = new CodexOptions(Model: "replay")
+        {
+            UseNativeToolPolicy = true,
+            NativeHome = stored.CodexHome,
+            AdditionalWritableRoots = folders
+        };
+        var process = new CodexReplay();
+        var backend = new CodexBackend(process, options);
+        var host = new TurnHost();
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", ToolEffect.Read, mode);
+        var lines = CodexReplay.Load("turn");
+        var opening = new OpeningReplay(process, lines);
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(opening, token, false);
+        var turn = await ExpectMethodAsync(process, "turn/start", token);
+        var sandbox = turn["params"]!["sandboxPolicy"]!;
+        if (mode == PermissionMode.AcceptEdits)
+        {
+            var roots = sandbox["writableRoots"]!.AsArray().Select(item => item!.GetValue<string>()).ToArray();
+            string[] expected = includeFolders ? [first, second] : [];
+            CollectionAssert.AreEqual(expected, roots);
+        }
+        else
+        {
+            Assert.AreEqual("readOnly", sandbox["type"]!.GetValue<string>());
+            Assert.IsNull(sandbox["writableRoots"]);
+        }
+
+        process.Send(lines[6]);
+        process.Send(lines[15]);
+        var result = await running.WaitAsync(token);
+        Assert.AreEqual(TurnStatus.Completed, result.Status);
+    }
+
+    [TestMethod]
+    public async Task InvalidAdditionalFoldersFailBeforeLaunchingCodex()
+    {
+        await using var stored = await ToolPolicyReplaySession.CreateAsync("codex", nativeCodex: true);
+        var options = new CodexOptions { UseNativeToolPolicy = true, AdditionalWritableRoots = ["../other"] };
+        var process = new CodexReplay();
+        var backend = new CodexBackend(process, options);
+        var host = new TurnHost();
+        var binding = stored.Owner.CreateBinding();
+        await using var session = new AgentSession(backend, host, binding);
+        var request = stored.Turn("test", ToolEffect.Read, PermissionMode.AcceptEdits);
+        var result = await session.RunTurnAsync(request, CancellationToken.None);
+        Assert.AreEqual("codex_workspace_folder_invalid", result.ErrorCode);
+        Assert.IsNull(process.Request);
+    }
+
+    [TestMethod]
     public async Task NativePolicyUsesProfileAndDeniesUnityToolWithoutGrant()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
