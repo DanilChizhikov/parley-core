@@ -130,7 +130,8 @@ namespace Parley.Core.Claude
                     await CompleteAsync(completion, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
-                catch (AgentBackendException error) when (fork is null && error.Code == ClaudeMissingSession.Code && attempt == 0 &&
+                catch (AgentBackendException error) when (_options.AllowMissingSessionFallback && fork is null &&
+                    error.Code == ClaudeMissingSession.Code && attempt == 0 &&
                     !cancellationToken.IsCancellationRequested && (turn?.CanReplay ?? true))
                 {
                     await StopAsync().ConfigureAwait(false);
