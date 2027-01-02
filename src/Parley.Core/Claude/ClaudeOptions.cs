@@ -26,5 +26,7 @@ namespace Parley.Core.Claude
         public TimeSpan InterruptGrace { get; init; } = TimeSpan.FromSeconds(5);
 
         public bool DisableSlashCommands { get; init; } = true;
+
+        public bool AllowMissingSessionFallback { get; init; } = true;
     }
 }

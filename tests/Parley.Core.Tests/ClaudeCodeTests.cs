@@ -200,6 +200,78 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow("result")]
+    [DataRow("stderr")]
+    public async Task StrictResumeDoesNotRestartAMissingConversation(string failure)
+    {
+        const string staleId = "22222222-2222-4222-8222-222222222222";
+        var diagnostic = $"No conversation found with session ID: {staleId}";
+        var stderr = failure == "stderr" ? diagnostic : null;
+        var lost = new RecoveryProcess(stderr, output =>
+        {
+            var detail = new JArray(diagnostic);
+            var result = new JObject { ["type"] = "result", ["is_error"] = true, ["errors"] = detail };
+            var json = result.ToString(Newtonsoft.Json.Formatting.None);
+            output.Send(json);
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(lost));
+        var options = new ClaudeOptions("claude") { AllowMissingSessionFallback = false };
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project", staleId);
+        var request = new TurnRequest("hello", context);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        finished.Status.Should().Be(TurnStatus.Failed);
+        finished.ErrorCode.Should().Be("claude_session_not_found");
+        host.Events.OfType<TurnFinished>().Should().ContainSingle();
+        var requests = runner.ReceivedCalls().Select(call => (ProcessRequest)call.GetArguments()[0]!).ToArray();
+        requests.Should().ContainSingle();
+        requests[0].Arguments.Should().Contain("--resume=" + staleId);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<BackendNotice>().Should().BeEmpty();
+        events.OfType<BackendSessionStarted>().Should().BeEmpty();
+        lost.UserMessages.Should().HaveCount(failure == "stderr" ? 0 : 1);
+    }
+
+    [TestMethod]
+    public async Task StrictResumeKeepsAnExistingConversation()
+    {
+        const string sessionId = "22222222-2222-4222-8222-222222222222";
+        var process = new RecoveryProcess(null, output =>
+        {
+            var result = new JObject { ["type"] = "result", ["subtype"] = "success", ["session_id"] = sessionId, ["result"] = "done" };
+            var json = result.ToString(Newtonsoft.Json.Formatting.None);
+            output.Send(json);
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude") { AllowMissingSessionFallback = false };
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project", sessionId);
+        var request = new TurnRequest("hello", context);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        finished.Status.Should().Be(TurnStatus.Completed);
+        var requests = runner.ReceivedCalls().Select(call => (ProcessRequest)call.GetArguments()[0]!).ToArray();
+        requests.Should().ContainSingle();
+        requests[0].Arguments.Should().Contain("--resume=" + sessionId);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<BackendSessionStarted>().Should().ContainSingle(item => item.BackendSessionId == sessionId);
+        process.UserMessages.Should().ContainSingle();
+    }
+
+    [TestMethod]
     public async Task ReplaysTextAndApprovalAndKeepsProcessForNextTurn()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
