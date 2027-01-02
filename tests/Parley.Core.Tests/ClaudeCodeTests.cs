@@ -16,6 +16,7 @@ public sealed class ClaudeCodeTests
     [DataRow("admitted", null)]
     [DataRow("refused", "fixture_admission_denied")]
     [DataRow("ordinary-runner", "claude_attachment_scope_unavailable")]
+    [DataRow("native-manual", "claude_attachment_scope_unavailable")]
     [DataRow("plan", "claude_attachment_scope_unavailable")]
     [DataRow("accept-edits", "claude_attachment_scope_unavailable")]
     [DataRow("continuation", "claude_attachment_scope_unavailable")]
@@ -27,7 +28,8 @@ public sealed class ClaudeCodeTests
         var directory = new ClaudeAttachmentDirectory(SyntheticAttachmentPath());
         var options = new ClaudeOptions("claude")
         {
-            AttachmentDirectory = scenario == "default" ? null : directory
+            AttachmentDirectory = scenario == "default" ? null : directory,
+            UseNativeToolPolicy = scenario == "native-manual"
         };
         IProcessRunner runner = scenario == "ordinary-runner" ? ordinary : fake;
         var backend = new ClaudeCodeBackend(runner, options);
@@ -74,6 +76,40 @@ public sealed class ClaudeCodeTests
                 fake.Replay.Process.Disposed.Should().BeFalse();
             }
         }
+    }
+
+    [TestMethod]
+    public async Task FailedAttachmentDrainRefusesNextTurnAndDetachedDiscovery()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new AttachmentReplayRunner(false);
+        runner.Replay.Process.FailDispose = true;
+        var options = new ClaudeOptions("claude")
+        {
+            AttachmentDirectory = new ClaudeAttachmentDirectory(SyntheticAttachmentPath())
+        };
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var first = await session.RunTurnAsync(request, deadline.Token);
+        var second = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Failed, first.Status);
+        Assert.AreEqual("claude_attachment_drain_unconfirmed", first.ErrorCode);
+        Assert.AreEqual(TurnStatus.Failed, second.Status);
+        Assert.AreEqual("claude_attachment_drain_unconfirmed", second.ErrorCode);
+        runner.Replay.Starts.Should().Be(1);
+        runner.OrdinaryStarts.Should().Be(0);
+        Func<Task> discover = async () => await backend.ReadModelsAsync("/project", deadline.Token);
+        var failure = await discover.Should().ThrowAsync<AgentBackendException>();
+        failure.Which.Code.Should().Be("claude_attachment_drain_unconfirmed");
+        runner.OrdinaryStarts.Should().Be(0);
+        Func<Task> dispose = async () => await session.DisposeAsync();
+        var disposal = await dispose.Should().ThrowAsync<AgentBackendException>();
+        disposal.Which.Code.Should().Be("claude_attachment_drain_unconfirmed");
     }
 
     [TestMethod]
@@ -1530,6 +1566,8 @@ public sealed class ClaudeCodeTests
 
         public bool Disposed { get; private set; }
 
+        public bool FailDispose { get; set; }
+
         public ToolCall? Control { get; set; }
 
         public JObject? ControlResponse { get; private set; }
@@ -1588,6 +1626,12 @@ public sealed class ClaudeCodeTests
         public ValueTask DisposeAsync()
         {
             Disposed = true;
+            if (FailDispose)
+            {
+                _output.Complete();
+                throw new IOException("Synthetic drain uncertainty.");
+            }
+
             return TerminateAsync(CancellationToken.None);
         }
 

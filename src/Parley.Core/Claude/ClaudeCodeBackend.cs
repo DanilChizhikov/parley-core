@@ -26,6 +26,7 @@ namespace Parley.Core.Claude
         private PermissionMode _mode;
         private Launch _launch;
         private string? _sessionId;
+        private volatile bool _attachmentDrainUncertain;
 
         public ClaudeCodeBackend(IProcessRunner processRunner, ClaudeOptions options, ISecretStore? secrets = null)
         {
@@ -61,6 +62,7 @@ namespace Parley.Core.Claude
         public async Task RunTurnAsync(TurnRequest request, IAgentSink sink, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            EnsureAttachmentDrainKnown();
             var fork = request.Session.ForkBackendSessionId;
             if (fork is not null && (string.IsNullOrWhiteSpace(fork) || request.Session.BackendSessionId is not null))
             {
@@ -69,7 +71,7 @@ namespace Parley.Core.Claude
 
             if (_options.AttachmentDirectory is not null &&
                 (_processRunner is not IClaudeAttachmentDirectoryRunner || request.Mode != PermissionMode.Manual ||
-                    request.ToolPolicy is not null || request.Continuation))
+                    _options.UseNativeToolPolicy || request.ToolPolicy is not null || request.Continuation))
             {
                 throw new AgentBackendException("claude_attachment_scope_unavailable",
                     "An attachment directory requires an owner-bound runner and a new Manual legacy turn.");
@@ -449,6 +451,7 @@ namespace Parley.Core.Claude
         private async Task<ClaudeTransport> StartTransportAsync(
             TurnRequest turn, (string Mode, string? SessionId, ClaudeAttachmentDirectory? Attachment) launch, CancellationToken token)
         {
+            EnsureAttachmentDrainKnown();
             var profile = _options.Authentication ?? new ClaudeAuthProfile();
             var auth = await ClaudeAuthentication.BuildAsync(profile, _secrets, token).ConfigureAwait(false);
             var arguments = BuildArguments(launch, auth.Settings, turn);
@@ -593,17 +596,49 @@ namespace Parley.Core.Claude
         private async ValueTask StopAsync()
         {
             ClaudeConversation? conversation;
+            var attachment = _options.AttachmentDirectory is not null;
             lock (_hostGate)
             {
                 conversation = _conversation;
+                if (conversation is null)
+                {
+                    EnsureAttachmentDrainKnown();
+                    return;
+                }
+
+                if (attachment)
+                {
+                    _attachmentDrainUncertain = true;
+                }
                 _conversation = null;
             }
 
-            if (conversation is not null)
+            try
             {
                 await conversation.DisposeAsync().ConfigureAwait(false);
             }
+            catch (Exception) when (attachment)
+            {
+                throw AttachmentDrainUnconfirmed();
+            }
+
+            if (attachment)
+            {
+                _attachmentDrainUncertain = false;
+            }
         }
+
+        private void EnsureAttachmentDrainKnown()
+        {
+            if (_attachmentDrainUncertain)
+            {
+                throw AttachmentDrainUnconfirmed();
+            }
+        }
+
+        private static AgentBackendException AttachmentDrainUnconfirmed() =>
+            new AgentBackendException("claude_attachment_drain_unconfirmed",
+                "The owner-bound attachment process did not confirm its drain. Further launches are refused.");
 
         private static string ToNativeMode(PermissionMode mode) => mode switch
         {
