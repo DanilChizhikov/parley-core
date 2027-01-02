@@ -20,14 +20,10 @@ namespace Parley.Core.Codex
                 configuredSandbox < activeSandbox || configuredPermissions < activeSandbox)
                 throw Unsupported();
 
-            var threadDirectory = thread["cwd"];
-            if (threadDirectory is not null &&
-                (threadDirectory.Type != JTokenType.String ||
-                    !string.Equals((string?)threadDirectory, directory, StringComparison.Ordinal)))
-                throw Unsupported();
+            VerifyEffectiveDirectory(thread["cwd"], threadResponse["cwd"], directory);
 
             var configuredApproval = ReadApproval(config["approval_policy"]);
-            var activeApproval = ReadApproval(threadResponse["approvalPolicy"]);
+            var activeApproval = ReadApproval(threadResponse["approvalPolicy"]) ?? throw Unsupported();
             var approval = SelectApproval(configuredApproval, activeApproval);
             return new CodexEmbeddedNativePolicy(approval, activeSandbox == 2 ? directory : null);
         }
@@ -88,15 +84,28 @@ namespace Parley.Core.Codex
             };
         }
 
-        private static string SelectApproval(string? configured, string? active)
+        private static void VerifyEffectiveDirectory(JToken? nested, JToken? outer, string directory)
+        {
+            if (nested is null && outer is null)
+                throw Unsupported();
+
+            if ((nested is not null && !MatchesDirectory(nested, directory)) ||
+                (outer is not null && !MatchesDirectory(outer, directory)))
+                throw Unsupported();
+        }
+
+        private static bool MatchesDirectory(JToken value, string directory) =>
+            value.Type == JTokenType.String && string.Equals((string?)value, directory, StringComparison.Ordinal);
+
+        private static string SelectApproval(string? configured, string active)
         {
             if (configured == "never" || active == "never")
                 return "never";
 
-            if (configured is not null && active is not null && configured != active)
+            if (configured is not null && configured != active)
                 throw Unsupported();
 
-            return active ?? configured ?? throw Unsupported();
+            return active;
         }
 
         private static AgentBackendException Unsupported() =>
