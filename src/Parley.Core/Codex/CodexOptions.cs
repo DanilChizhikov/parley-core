@@ -16,5 +16,7 @@ namespace Parley.Core.Codex
         public IReadOnlyList<string> AdditionalWritableRoots { get; init; } = Array.Empty<string>();
 
         public bool UseNativeToolPolicy { get; init; }
+
+        public bool UseEmbeddedNativePermissions { get; init; }
     }
 }

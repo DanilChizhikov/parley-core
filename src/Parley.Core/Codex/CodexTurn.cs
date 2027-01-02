@@ -23,6 +23,7 @@ namespace Parley.Core.Codex
         private string? _turnId;
         private string? _terminal;
         internal TurnRequest? Request { get; init; }
+        internal bool NativeApprovalsDisabled { get; init; }
         private int _startId;
         private string? _failureCode;
 
@@ -338,7 +339,7 @@ namespace Parley.Core.Codex
         private async Task<ApprovalDecision> DecideAsync(DispatchMessage dispatch, PermissionMode mode, CancellationToken token)
         {
             var decision = new ApprovalDecision(false);
-            if (CodexApprovals.CanApprove(dispatch.Method, mode, _governed))
+            if (!NativeApprovalsDisabled && CodexApprovals.CanApprove(dispatch.Method, mode, _governed))
             {
                 var itemId = (string?)dispatch.Parameters["itemId"];
                 var item = _mapper.FindItem(itemId);

@@ -18,6 +18,14 @@ The console shows plan steps as Codex updates them. After a successful planning 
 
 Hosts using native tool policy can provide explicitly selected folders in `CodexOptions.AdditionalWritableRoots`. The default is empty. Native Accept Edits turns validate each absolute directory and include distinct additional paths in the workspace sandbox. Missing folders, linked paths, parent traversal and filesystem roots fail the turn before launch. Recreate the backend after changing the selection. Manual, Plan and governed runs receive no extra write access.
 
+## Embedded native permissions
+
+An embedding host may opt in to `CodexOptions.UseEmbeddedNativePermissions` for a fresh standalone Manual turn using the installed CLI and its native authentication. The default behavior above is unchanged. This mode requires a new backend for every turn and one absolute normalized working directory. Resume, fork, continuation, plan, API-key mode, additional writable roots, native tool policy and model/instruction overrides are not supported.
+
+The app server is started with the selected working directory. Core reads its native configuration, opens a thread without providing an explicit thread working directory or permission override, and validates the returned native sandbox and approval policy before sending a prompt. This avoids requesting a persistent project-trust change through thread startup. Existing read-only or workspace-write sandboxes are preserved; a full-access sandbox is restricted to workspace writes with the selected directory, no network and no temporary-directory additions. Unknown or inconsistent permissions are refused. Native `never` is preserved, including refusal of unexpected approval requests. Otherwise the host receives native approval requests for an explicit decision.
+
+This option is not a filesystem admission mechanism or an OS resource boundary. The embedding host must supply an appropriately scoped process runner, verify the working directory and native profile, and enforce its own authority boundaries and user decisions. The embedded mode is tested with synthetic app-server transcripts; it does not establish live CLI parity or process-owner admission.
+
 ## Authentication
 
 The default uses CLI-managed credentials, including the CLI's existing `CODEX_HOME` and its credential configuration. The console exposes native browser login, device login, status and logout.
