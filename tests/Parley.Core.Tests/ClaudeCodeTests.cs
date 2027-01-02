@@ -12,6 +12,95 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    [DataRow("default", null)]
+    [DataRow("admitted", null)]
+    [DataRow("refused", "fixture_admission_denied")]
+    [DataRow("ordinary-runner", "claude_attachment_scope_unavailable")]
+    [DataRow("plan", "claude_attachment_scope_unavailable")]
+    [DataRow("accept-edits", "claude_attachment_scope_unavailable")]
+    [DataRow("continuation", "claude_attachment_scope_unavailable")]
+    public async Task AttachmentDirectoryRequiresExactOwnerBoundManualLaunch(string scenario, string? error)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var fake = new AttachmentReplayRunner(scenario == "refused");
+        var ordinary = new ReplayRunner();
+        var directory = new ClaudeAttachmentDirectory(SyntheticAttachmentPath());
+        var options = new ClaudeOptions("claude")
+        {
+            AttachmentDirectory = scenario == "default" ? null : directory
+        };
+        IProcessRunner runner = scenario == "ordinary-runner" ? ordinary : fake;
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var mode = scenario switch
+        {
+            "plan" => PermissionMode.Plan,
+            "accept-edits" => PermissionMode.AcceptEdits,
+            _ => PermissionMode.Manual
+        };
+        var request = new TurnRequest("hello", context, mode) { Continuation = scenario == "continuation" };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(error is null ? TurnStatus.Completed : TurnStatus.Failed, finished.Status);
+        Assert.AreEqual(error, finished.ErrorCode);
+        ordinary.Starts.Should().Be(0);
+        fake.OrdinaryStarts.Should().Be(scenario == "default" ? 1 : 0);
+        if (scenario is "admitted" or "refused")
+        {
+            fake.Admitted.Should().NotBeNull();
+            fake.Admitted!.Session.Should().Be(context);
+            fake.Admitted.AttachmentDirectory.Should().Be(directory);
+            fake.Admitted.Process.WorkingDirectory.Should().Be(context.WorkingDirectory);
+            fake.Admitted.Process.Arguments.Where(arg => arg.StartsWith("--add-dir", StringComparison.Ordinal))
+                .Should().Equal("--add-dir=" + directory.Path);
+            fake.Admitted.Process.Arguments.Should().Contain("--strict-mcp-config");
+            fake.Admitted.Process.Arguments.Should().Contain("--permission-mode");
+            fake.Admitted.Process.Arguments.Should().Contain("default");
+            fake.Replay.Starts.Should().Be(scenario == "admitted" ? 1 : 0);
+            if (scenario == "admitted")
+            {
+                fake.Replay.Process.Disposed.Should().BeTrue();
+            }
+        }
+        else
+        {
+            fake.Admitted.Should().BeNull();
+            if (scenario == "default")
+            {
+                fake.Replay.Request!.Arguments.Should().NotContain(arg => arg.StartsWith("--add-dir", StringComparison.Ordinal));
+                fake.Replay.Process.Disposed.Should().BeFalse();
+            }
+        }
+    }
+
+    [TestMethod]
+    public void AttachmentDirectoryRejectsNoncanonicalRootAndControlPaths()
+    {
+        var root = Path.GetPathRoot(AppContext.BaseDirectory)!;
+        var canonical = SyntheticAttachmentPath();
+        var invalid = new[]
+        {
+            "", "relative/path", root, canonical + Path.DirectorySeparatorChar,
+            Path.Combine(canonical, "..", "other"), Path.Combine(canonical, ".", "nested"),
+            canonical + "\nitem", canonical + "\0item",
+            canonical + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + "nested"
+        };
+        for (var i = 0; i < invalid.Length; i++)
+        {
+            var path = invalid[i];
+            Action create = () => _ = new ClaudeAttachmentDirectory(path);
+            create.Should().Throw<ArgumentException>();
+        }
+        new ClaudeAttachmentDirectory(canonical).Path.Should().Be(canonical);
+    }
+
+    private static string SyntheticAttachmentPath() =>
+        Path.Combine(Path.GetPathRoot(AppContext.BaseDirectory)!, "synthetic", "topic attachments");
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public async Task ReportsNativeFinalResultWithoutRepeatingVisibleDeltas(bool report)
@@ -1385,6 +1474,34 @@ public sealed class ClaudeCodeTests
             }
 
             return Decision ?? new ApprovalDecision(Approve);
+        }
+    }
+
+    private sealed class AttachmentReplayRunner(bool refuse) : IClaudeAttachmentDirectoryRunner
+    {
+        public ReplayRunner Replay { get; } = new();
+
+        public int OrdinaryStarts { get; private set; }
+
+        public ClaudeAttachmentProcessRequest? Admitted { get; private set; }
+
+        public ValueTask<IRunningProcess> StartAsync(ProcessRequest request, CancellationToken cancellationToken)
+        {
+            OrdinaryStarts++;
+            return Replay.StartAsync(request, cancellationToken);
+        }
+
+        public ValueTask<IRunningProcess> StartWithAttachmentDirectoryAsync(
+            ClaudeAttachmentProcessRequest request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Admitted = request;
+            if (refuse)
+            {
+                throw new AgentBackendException("fixture_admission_denied", "Synthetic owner denied the directory.");
+            }
+
+            return Replay.StartAsync(request.Process, cancellationToken);
         }
     }
 
