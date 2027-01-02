@@ -24,6 +24,12 @@ namespace Parley.Core.Codex
         public async Task<CodexRpc> OpenAsync((string Directory, string? ProtectedHome) scope, CancellationToken token)
         {
             var arguments = new List<string> { "app-server" };
+            if (_options.UseEmbeddedNativePermissions)
+            {
+                arguments.Add("-c");
+                arguments.Add("approvals_reviewer=\"user\"");
+            }
+
             if (_options.ApiKey is not null)
             {
                 var home = _options.ApiKey.Home.DirectoryPath;

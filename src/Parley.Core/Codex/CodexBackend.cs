@@ -19,6 +19,7 @@ namespace Parley.Core.Codex
         private SessionContext? _previous;
         private Guid? _planSession;
         private bool _disposed;
+        private int _embeddedTurnStarted;
 
         public CodexBackend(IProcessRunner runner, CodexOptions options)
         {
@@ -35,6 +36,7 @@ namespace Parley.Core.Codex
                 throw new ObjectDisposedException(nameof(CodexBackend));
             }
 
+            RequireFreshEmbeddedNativeTurn(request);
             var policy = request.ToolPolicy;
             var nativePolicy = _options.UseNativeToolPolicy;
             var legacy = nativePolicy && policy?.UseLegacyPermissionModes == true &&
@@ -76,7 +78,8 @@ namespace Parley.Core.Codex
             var rpc = await OpenAsync(process, startupScope).ConfigureAwait(false);
             await using (rpc.ConfigureAwait(false))
             {
-                var response = await PrepareThreadAsync(rpc, (request, governance), startupScope).ConfigureAwait(false);
+                var prepared = await PrepareThreadAsync(rpc, (request, governance), startupScope).ConfigureAwait(false);
+                var response = prepared.Response;
                 var thread = response["thread"] as JObject;
                 var threadId = (string?)thread?["id"];
                 if (string.IsNullOrWhiteSpace(threadId))
@@ -115,7 +118,9 @@ namespace Parley.Core.Codex
                 }
 
                 var model = _options.Model ?? (string?)response["model"];
-                var parameters = TurnParameters(request, (threadId!, model, governance is not null), folders);
+                var parameters = prepared.EmbeddedPolicy is { } embedded
+                    ? embedded.TurnParameters(threadId!, BuildInput(request))
+                    : TurnParameters(request, (threadId!, model, governance is not null), folders);
                 if (started.IsPending)
                 {
                     var persistentSink = (TurnSink)sink;
@@ -124,7 +129,11 @@ namespace Parley.Core.Codex
                 }
 
                 var execution = (policy, governance is not null);
-                var turn = new CodexTurn(rpc, sink, execution) { Request = request };
+                var turn = new CodexTurn(rpc, sink, execution)
+                {
+                    Request = request,
+                    NativeApprovalsDisabled = prepared.EmbeddedPolicy?.ApprovalsDisabled == true
+                };
                 _planSession = request.Mode == PermissionMode.Plan ? request.Session.Id : null;
                 await turn.RunAsync(parameters, request.Mode, cancellationToken).ConfigureAwait(false);
             }
@@ -311,16 +320,61 @@ namespace Parley.Core.Codex
             }
         }
 
-        private async Task<JObject> PrepareThreadAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, StartupScope scope)
+        private async Task<PreparedThread> PrepareThreadAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, StartupScope scope)
         {
             try
             {
-                return await InitializeAsync(rpc, turn, scope.Token).ConfigureAwait(false);
+                if (_options.UseEmbeddedNativePermissions)
+                {
+                    return await InitializeEmbeddedNativeAsync(rpc, turn.Request, scope.Token).ConfigureAwait(false);
+                }
+
+                var response = await InitializeAsync(rpc, turn, scope.Token).ConfigureAwait(false);
+                return new PreparedThread(response, null);
             }
             catch (OperationCanceledException) when (scope.TimedOut)
             {
                 throw StartupTimedOut();
             }
+        }
+
+        private void RequireFreshEmbeddedNativeTurn(TurnRequest request)
+        {
+            if (!_options.UseEmbeddedNativePermissions)
+                return;
+
+            var directory = request.Session.WorkingDirectory;
+            if (request.Mode != PermissionMode.Manual || request.ToolPolicy is not null ||
+                _options.UseNativeToolPolicy || _options.ApiKey is not null ||
+                _options.AdditionalWritableRoots.Count != 0 || _options.Model is not null ||
+                _options.ReasoningEffort is not null || _options.DeveloperInstructions is not null ||
+                _options.ThreadDeveloperInstructions is not null || request.Continuation ||
+                request.Session.BackendSessionId is not null || request.Session.ForkBackendSessionId is not null ||
+                _previous is not null || request.Input is not null || !Path.IsPathFullyQualified(directory) ||
+                string.Equals(Path.GetPathRoot(directory), directory, StringComparison.Ordinal) ||
+                !string.Equals(Path.GetFullPath(directory), directory, StringComparison.Ordinal))
+            {
+                throw new AgentBackendException("codex_embedded_request_unsupported",
+                    "Embedded Codex requires a fresh native session with one absolute project directory and no permission overrides.");
+            }
+
+            if (Interlocked.Exchange(ref _embeddedTurnStarted, 1) != 0)
+                throw new AgentBackendException("codex_embedded_request_unsupported", "Embedded Codex requires a new backend for each turn.");
+        }
+
+        private async Task<PreparedThread> InitializeEmbeddedNativeAsync(
+            CodexRpc rpc, TurnRequest request, CancellationToken token)
+        {
+            await InitializeConnectionAsync(rpc, null, token).ConfigureAwait(false);
+            var directory = request.Session.WorkingDirectory;
+            var configParameters = new JObject { ["includeLayers"] = false, ["cwd"] = directory };
+            var configRequest = new RpcRequest("config/read", configParameters, "codex_embedded_config_read_failed");
+            var config = await RequestAsync(rpc, configRequest, token).ConfigureAwait(false);
+            var threadParameters = new JObject();
+            var start = new RpcRequest("thread/start", threadParameters, "codex_thread_start_failed");
+            var response = await RequestAsync(rpc, start, token).ConfigureAwait(false);
+            var policy = CodexEmbeddedNativePolicy.Select(config, response, directory);
+            return new PreparedThread(response, policy);
         }
 
         private async Task<JObject> InitializeAsync(CodexRpc rpc, (TurnRequest Request, CodexGovernance? Governance) turn, CancellationToken token)
@@ -581,6 +635,8 @@ namespace Parley.Core.Codex
                 }
             }
         }
+
+        private sealed record PreparedThread(JObject Response, CodexEmbeddedNativePolicy? EmbeddedPolicy);
 
         private sealed record RpcRequest(string Method, JObject Parameters, string FailureCode);
 
