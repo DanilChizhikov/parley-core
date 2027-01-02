@@ -97,6 +97,82 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow("background", false)]
+    [DataRow("foreign-uuid", false)]
+    [DataRow("foreign-uuids", false)]
+    [DataRow("contradictory-uuids", false)]
+    [DataRow("foreign-session", false)]
+    [DataRow("exact", true)]
+    [DataRow("exact-origin", true)]
+    public async Task FinalResultRequiresIndependentPromptAndSessionCorrelation(string scenario, bool expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const string sessionId = "11111111-1111-4111-8111-111111111111";
+        const string foreignId = "22222222-2222-4222-8222-222222222222";
+        RecoveryProcess? process = null;
+        process = new RecoveryProcess(null, output =>
+        {
+            var id = (string)process!.UserMessages[^1]["uuid"]!;
+            output.Send($$$"""{"type":"system","subtype":"init","session_id":"{{{sessionId}}}"}""");
+            output.Send($$$"""{"type":"user","isReplay":true,"uuid":"{{{id}}}"}""");
+            var terminal = new JObject
+            {
+                ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
+                ["result"] = "native final", ["session_id"] = sessionId
+            };
+            switch (scenario)
+            {
+                case "background":
+                    terminal["origin"] = "task-notification";
+                    terminal["session_id"] = foreignId;
+                    break;
+                case "foreign-uuid":
+                    terminal["user_message_uuid"] = foreignId;
+                    break;
+                case "foreign-uuids":
+                    terminal["user_message_uuids"] = new JArray(id, foreignId);
+                    break;
+                case "contradictory-uuids":
+                    terminal["user_message_uuid"] = id;
+                    terminal["user_message_uuids"] = new JArray(foreignId);
+                    break;
+                case "foreign-session":
+                    terminal["user_message_uuid"] = id;
+                    terminal["session_id"] = foreignId;
+                    break;
+                case "exact-origin":
+                    terminal["origin"] = "task-notification";
+                    terminal["user_message_uuid"] = id;
+                    break;
+                case "exact":
+                    terminal["user_message_uuid"] = id;
+                    terminal["user_message_uuids"] = new JArray(id);
+                    break;
+            }
+            output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var backend = new ClaudeCodeBackend(runner, new ClaudeOptions("claude"));
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = true };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should()
+            .Equal(expected ? new[] { "native final" } : Array.Empty<string>());
+        events.OfType<BackendSessionStarted>().Should().ContainSingle().Which.BackendSessionId.Should().Be(sessionId);
+        var next = await session.RunTurnAsync(request, deadline.Token);
+        Assert.AreEqual(TurnStatus.Completed, next.Status);
+        ((string?)process.UserMessages[^1]["session_id"]).Should().Be(sessionId);
+    }
+
+    [TestMethod]
     [DataRow("2.1.283", false)]
     [DataRow("2.1.284", true)]
     [DataRow(null, false)]

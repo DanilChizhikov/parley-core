@@ -21,6 +21,8 @@ namespace Parley.Core.Claude
 
         internal bool CanReplay { get; private set; } = true;
         internal bool HasMatchedResult { get; private set; }
+        internal bool ReportFinalAnswer { get; init; }
+        internal string? ExpectedSessionId { get; set; }
         internal TurnInput? Input { get; init; }
         internal PermissionMode Mode => _bridge.Mode;
         internal bool RestartForBypass => _bypassReview != null;
@@ -49,6 +51,7 @@ namespace Parley.Core.Claude
         internal async Task<JObject> ReadAsync(CancellationToken token)
         {
             JObject? completed = null;
+            var completedMatches = false;
             DateTime deadline = default;
             try
             {
@@ -66,7 +69,7 @@ namespace Parley.Core.Claude
                         wait = deadline - DateTime.UtcNow;
                         if (wait <= TimeSpan.Zero)
                         {
-                            return MatchedResult(completed);
+                            return MatchedResult(completed, completedMatches);
                         }
                     }
                     var message = await _route.ReadAsync(wait, token).ConfigureAwait(false);
@@ -74,7 +77,7 @@ namespace Parley.Core.Claude
                     {
                         if (completed != null)
                         {
-                            return MatchedResult(completed);
+                            return MatchedResult(completed, completedMatches);
                         }
                         continue;
                     }
@@ -97,6 +100,17 @@ namespace Parley.Core.Claude
                         completed = null;
                     }
 
+                    var isResult = (string?)message["type"] == "result";
+                    var matches = !ReportFinalAnswer || (isResult && _boundary.CorrelatesResult(message) && SessionMatches(message));
+                    if (ReportFinalAnswer)
+                    {
+                        var canEstablishSession = isResult ? matches :
+                            ExpectedSessionId is not null || ((string?)message["type"] == "system" && (string?)message["subtype"] == "init") ||
+                            ((string?)message["type"] == "user" && message["isReplay"]?.Type == JTokenType.Boolean &&
+                                (bool?)message["isReplay"] == true && _promptId is not null && (string?)message["uuid"] == _promptId);
+                        message = CorrelateSession(message, canEstablishSession);
+                    }
+
                     if (_boundary.Ends(message))
                     {
                         if (Input?.PendingId is { } pendingId && (string?)message["type"] == "result" &&
@@ -104,6 +118,7 @@ namespace Parley.Core.Claude
                         {
                             CanReplay = false;
                             completed = message;
+                            completedMatches = matches;
                             deadline = DateTime.UtcNow.AddSeconds(2);
                             _mapped = FinishMappingResponseAsync(_mapped, message, token);
                             _boundary = new ClaudeTurnBoundary(pendingId);
@@ -122,7 +137,7 @@ namespace Parley.Core.Claude
                                 throw new AgentBackendException("claude_auth_required", "Claude authentication is required.");
                             }
 
-                            return MatchedResult(message);
+                            return MatchedResult(message, matches);
                         }
 
                         return _boundary.LastResult ?? ClaudeTurnBoundary.Synthetic;
@@ -177,10 +192,36 @@ namespace Parley.Core.Claude
             }
         }
 
-        private JObject MatchedResult(JObject result)
+        private JObject MatchedResult(JObject result, bool matches)
         {
-            HasMatchedResult = true;
+            HasMatchedResult = matches;
             return result;
+        }
+
+        private bool SessionMatches(JObject message)
+        {
+            var id = message["session_id"];
+            return id?.Type is null or JTokenType.Null ||
+                (id.Type == JTokenType.String && !string.IsNullOrEmpty((string?)id) &&
+                    (ExpectedSessionId is null || (string?)id == ExpectedSessionId));
+        }
+
+        private JObject CorrelateSession(JObject message, bool correlated)
+        {
+            if (correlated && SessionMatches(message))
+            {
+                ExpectedSessionId ??= (string?)message["session_id"];
+                return message;
+            }
+
+            if (message["session_id"] is null)
+            {
+                return message;
+            }
+
+            var copy = (JObject)message.DeepClone();
+            copy.Remove("session_id");
+            return copy;
         }
 
         internal async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken token)

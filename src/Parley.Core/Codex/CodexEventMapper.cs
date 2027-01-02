@@ -12,6 +12,7 @@ namespace Parley.Core.Codex
         private readonly IAgentSink _sink;
         private readonly Dictionary<string, JObject> _items = new();
         private readonly HashSet<string> _textStreams = new();
+        private readonly Dictionary<string, JObject> _completedAnswers = new();
 
         internal string? PlanText { get; private set; }
 
@@ -19,13 +20,15 @@ namespace Parley.Core.Codex
 
         internal bool HasDeferredQuestions { get; private set; }
 
-        internal string? FinalAnswer => _hasAnswerQuestion
-            ? null : string.IsNullOrEmpty(_finalText) ? _lastCompletedText : _finalText;
+        internal string? FinalAnswer => _hasAnswerQuestion || _ambiguousAnswer
+            ? null : _hasPhase ? _finalText : _lastCompletedText;
 
         private JToken? _usageTotal;
         private string? _lastCompletedText;
         private string? _finalText;
         private bool _hasAnswerQuestion;
+        private bool _hasPhase;
+        private bool _ambiguousAnswer;
 
         public CodexEventMapper(IAgentSink sink)
         {
@@ -98,8 +101,30 @@ namespace Parley.Core.Codex
 
         internal void ObserveCompletedAnswer(JObject? item)
         {
-            if (item is null || item["type"]?.Type != JTokenType.String || (string?)item["type"] != "agentMessage" ||
-                item["id"]?.Type != JTokenType.String || string.IsNullOrEmpty((string?)item["id"]))
+            if (item is null || item["id"]?.Type != JTokenType.String || string.IsNullOrEmpty((string?)item["id"]))
+            {
+                return;
+            }
+
+            var id = (string)item["id"]!;
+            var isAnswer = item["type"]?.Type == JTokenType.String && (string?)item["type"] == "agentMessage";
+            var answer = new JObject { ["type"] = item["type"]?.DeepClone() };
+            if (isAnswer)
+            {
+                answer["phase"] = item["phase"]?.DeepClone();
+                answer["text"] = item["text"]?.DeepClone();
+                answer["questions"] = item["questions"]?.DeepClone();
+            }
+
+            if (_completedAnswers.TryGetValue(id, out var previous))
+            {
+                var wasAnswer = previous["type"]?.Type == JTokenType.String && (string?)previous["type"] == "agentMessage";
+                _ambiguousAnswer |= (isAnswer || wasAnswer) && !JToken.DeepEquals(previous, answer);
+                return;
+            }
+
+            _completedAnswers.Add(id, answer);
+            if (!isAnswer)
             {
                 return;
             }
@@ -110,10 +135,19 @@ namespace Parley.Core.Codex
                 return;
             }
 
-            _lastCompletedText = item["text"]?.Type == JTokenType.String ? (string?)item["text"] : null;
+            var text = item["text"]?.Type == JTokenType.String ? (string?)item["text"] : null;
+            text = string.IsNullOrWhiteSpace(text) ? null : text;
+            if (item["phase"]?.Type is null or JTokenType.Null)
+            {
+                _lastCompletedText = text;
+                return;
+            }
+
+            _hasPhase = true;
             if (item["phase"]?.Type == JTokenType.String && (string?)item["phase"] == "final_answer")
             {
-                _finalText = _lastCompletedText;
+                _ambiguousAnswer |= text is null;
+                _finalText = text;
             }
         }
 

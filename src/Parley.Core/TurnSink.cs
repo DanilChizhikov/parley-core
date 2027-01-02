@@ -24,6 +24,8 @@ namespace Parley.Core
 
         public CancellationToken PauseRequested => CancellationToken.None;
 
+        internal bool ReportFinalAnswer { get; init; }
+
         internal bool IsPersistent => _publication.Journal is not null;
 
         public TurnSink(Guid turnId, TurnPublication publication, (CancellationToken Lifetime, CancellationToken Force, TimeSpan ToolDeadline) signals)
@@ -44,7 +46,10 @@ namespace Parley.Core
                 if (message is FinalAnswerCompleted answer)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    _finalAnswer = answer;
+                    if (ReportFinalAnswer)
+                    {
+                        _finalAnswer = answer;
+                    }
                     return;
                 }
 

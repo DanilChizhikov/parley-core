@@ -103,6 +103,7 @@ public sealed class AgentSessionTests
 
     [TestMethod]
     [DataRow("completed", TurnStatus.Completed)]
+    [DataRow("disabled", TurnStatus.Completed)]
     [DataRow("cancelled", TurnStatus.Cancelled)]
     [DataRow("failed", TurnStatus.Failed)]
     public async Task FinalAnswerIsPublishedOnlyWithCompletedTurn(string scenario, TurnStatus status)
@@ -123,7 +124,7 @@ public sealed class AgentSessionTests
         });
         var host = new RecordingHost();
         await using var session = new AgentSession(backend, host);
-        var request = Request with { ReportFinalAnswer = true };
+        var request = Request with { ReportFinalAnswer = scenario != "disabled" };
 
         var result = await session.RunTurnAsync(request, cancellation.Token);
 
