@@ -82,7 +82,7 @@ namespace Parley.Core
                 var journal = _binding is null ? null : new SessionJournal(_binding, _host, lifetime);
                 var publication = new TurnPublication(_host, journal);
                 var signals = (Lifetime: lifetime.Token, Force: control.Force, request.Execution.ToolDeadline);
-                var sink = new TurnSink(turnId, publication, signals);
+                var sink = new TurnSink(turnId, publication, signals) { ReportFinalAnswer = request.ReportFinalAnswer };
                 var started = new TurnStarted(turnId, request.Session) { IsContinuation = request.Continuation };
                 if (journal is null)
                 {

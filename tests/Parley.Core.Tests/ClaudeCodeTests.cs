@@ -12,6 +12,192 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReportsNativeFinalResultWithoutRepeatingVisibleDeltas(bool report)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = report };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<TextDelta>().Select(item => item.Text).Should().Equal("Before approval. ");
+        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should()
+            .Equal(report ? new[] { "Before approval." } : Array.Empty<string>());
+        if (report)
+        {
+            host.Events[^2].Should().Be(new BackendEventReceived(finished.TurnId, new FinalAnswerCompleted("Before approval.")));
+        }
+    }
+
+    [TestMethod]
+    [DataRow("missing", TurnStatus.Completed)]
+    [DataRow("failure", TurnStatus.Failed)]
+    [DataRow("unrelated", TurnStatus.Failed)]
+    [DataRow("missing-success-flag", TurnStatus.Completed)]
+    public async Task DoesNotReportUnconfirmedNativeFinalResult(string scenario, TurnStatus status)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var process = new RecoveryProcess(null, output =>
+        {
+            output.Send("""{"type":"assistant","message":{"content":[{"type":"text","text":"progress"}]}}""");
+            var terminal = new JObject
+            {
+                ["type"] = "result",
+                ["subtype"] = "success",
+                ["is_error"] = false,
+                ["result"] = "do not report this"
+            };
+            if (scenario == "missing")
+            {
+                terminal.Remove("result");
+            }
+            else if (scenario == "missing-success-flag")
+            {
+                terminal.Remove("is_error");
+            }
+            else if (scenario == "failure")
+            {
+                terminal["is_error"] = true;
+            }
+            else if (scenario == "unrelated")
+            {
+                terminal["origin"] = "task-notification";
+            }
+            var json = terminal.ToString(Newtonsoft.Json.Formatting.None);
+            output.Send(json);
+            if (scenario == "unrelated")
+            {
+                output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+                output.Complete();
+            }
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = true };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(status, finished.Status);
+        if (scenario == "unrelated")
+        {
+            Assert.AreEqual("claude_process_exited", finished.ErrorCode);
+        }
+        host.Events.OfType<BackendEventReceived>().Select(item => item.Event)
+            .OfType<FinalAnswerCompleted>().Should().BeEmpty();
+    }
+
+    [TestMethod]
+    [DataRow("background", false)]
+    [DataRow("foreign-uuid", false)]
+    [DataRow("foreign-uuids", false)]
+    [DataRow("contradictory-uuids", false)]
+    [DataRow("foreign-session", false)]
+    [DataRow("exact", true)]
+    [DataRow("exact-origin", true)]
+    [DataRow("exact-origin-before-echo", true)]
+    public async Task FinalResultRequiresIndependentPromptAndSessionCorrelation(string scenario, bool expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        const string sessionId = "11111111-1111-4111-8111-111111111111";
+        const string foreignId = "22222222-2222-4222-8222-222222222222";
+        RecoveryProcess? process = null;
+        process = new RecoveryProcess(null, output =>
+        {
+            var id = (string)process!.UserMessages[^1]["uuid"]!;
+            output.Send($$$"""{"type":"system","subtype":"init","session_id":"{{{sessionId}}}"}""");
+            if (scenario != "exact-origin-before-echo")
+            {
+                output.Send($$$"""{"type":"user","isReplay":true,"uuid":"{{{id}}}"}""");
+            }
+            var terminal = new JObject
+            {
+                ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
+                ["result"] = "native final", ["session_id"] = sessionId
+            };
+            switch (scenario)
+            {
+                case "background":
+                    terminal["origin"] = "task-notification";
+                    terminal["session_id"] = foreignId;
+                    break;
+                case "foreign-uuid":
+                    terminal["user_message_uuid"] = foreignId;
+                    break;
+                case "foreign-uuids":
+                    terminal["user_message_uuids"] = new JArray(id, foreignId);
+                    break;
+                case "contradictory-uuids":
+                    terminal["user_message_uuid"] = id;
+                    terminal["user_message_uuids"] = new JArray(foreignId);
+                    break;
+                case "foreign-session":
+                    terminal["user_message_uuid"] = id;
+                    terminal["session_id"] = foreignId;
+                    break;
+                case "exact-origin":
+                case "exact-origin-before-echo":
+                    terminal["origin"] = "task-notification";
+                    terminal["user_message_uuid"] = id;
+                    break;
+                case "exact":
+                    terminal["user_message_uuid"] = id;
+                    terminal["user_message_uuids"] = new JArray(id);
+                    break;
+            }
+            if (!expected)
+            {
+                terminal["result"] = "unrelated result";
+                output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+                output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+                var current = new JObject
+                {
+                    ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
+                    ["result"] = "native final", ["session_id"] = sessionId, ["user_message_uuid"] = id
+                };
+                output.Send(current.ToString(Newtonsoft.Json.Formatting.None));
+            }
+            else
+            {
+                output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+            }
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var backend = new ClaudeCodeBackend(runner, new ClaudeOptions("claude"));
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = true };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should().Equal("native final");
+        events.OfType<TextDelta>().Select(item => item.Text).Should().NotContain("unrelated result");
+        events.OfType<BackendSessionStarted>().Should().ContainSingle().Which.BackendSessionId.Should().Be(sessionId);
+        var next = await session.RunTurnAsync(request, deadline.Token);
+        Assert.AreEqual(TurnStatus.Completed, next.Status);
+        ((string?)process.UserMessages[^1]["session_id"]).Should().Be(sessionId);
+    }
+
+    [TestMethod]
     [DataRow("2.1.283", false)]
     [DataRow("2.1.284", true)]
     [DataRow(null, false)]

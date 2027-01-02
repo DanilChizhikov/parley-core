@@ -14,5 +14,7 @@ namespace Parley.Core
         public IReadOnlyList<TurnImage> Images { get; init; } = Array.Empty<TurnImage>();
 
         public bool Continuation { get; init; }
+
+        public bool ReportFinalAnswer { get; init; }
     }
 }

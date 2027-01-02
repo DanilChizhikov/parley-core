@@ -118,7 +118,12 @@ namespace Parley.Core.Claude
                     var promptId = Guid.NewGuid().ToString("D");
                     var user = ClaudeWire.UserMessage(request, _sessionId, promptId);
                     route = current.OpenRoute(false);
-                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId) { Input = request.Input };
+                    turn = new ClaudeTurn((current.Transport, route), sink, toolPolicy, promptId)
+                    {
+                        Input = request.Input,
+                        ReportFinalAnswer = request.ReportFinalAnswer,
+                        ExpectedSessionId = fork is null ? _sessionId : request.Session.Id.ToString("D")
+                    };
                     cancellationToken.ThrowIfCancellationRequested();
                     dispatched = true;
                     await current.Transport.WriteAsync(user, cancellationToken).ConfigureAwait(false);
@@ -135,7 +140,12 @@ namespace Parley.Core.Claude
                     var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
                     _mode = turn.Mode;
                     current.CloseRoute(route);
-                    var completion = (current, result, turn.RestartForBypass);
+                    if (request.ReportFinalAnswer)
+                    {
+                        _sessionId = turn.ExpectedSessionId;
+                    }
+                    var reportFinal = request.ReportFinalAnswer && turn.HasMatchedResult;
+                    var completion = (current, result, turn.RestartForBypass, reportFinal);
                     await CompleteAsync(completion, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -191,13 +201,22 @@ namespace Parley.Core.Claude
 
             conversation.IdleBinding = toolPolicy.Bridge;
             var route = conversation.OpenRoute(true);
-            var turn = new ClaudeTurn((conversation.Transport, route), sink, toolPolicy, null);
+            var turn = new ClaudeTurn((conversation.Transport, route), sink, toolPolicy, null)
+            {
+                ReportFinalAnswer = request.ReportFinalAnswer,
+                ExpectedSessionId = _sessionId
+            };
             try
             {
                 var result = await turn.ReadAsync(token).ConfigureAwait(false);
                 _mode = turn.Mode;
                 conversation.CloseRoute(route);
-                var completion = (conversation, result, turn.RestartForBypass);
+                if (request.ReportFinalAnswer)
+                {
+                    _sessionId = turn.ExpectedSessionId;
+                }
+                var reportFinal = request.ReportFinalAnswer && turn.HasMatchedResult;
+                var completion = (conversation, result, turn.RestartForBypass, reportFinal);
                 await CompleteAsync(completion, sink, token).ConfigureAwait(false);
             }
             catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
@@ -217,7 +236,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart) completion,
+        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart, bool ReportFinal) completion,
             IAgentSink sink, CancellationToken token)
         {
             var result = completion.Result;
@@ -249,6 +268,15 @@ namespace Parley.Core.Claude
                     var context = new ContextUsageReported(used, window);
                     await sink.PublishAsync(context, token).ConfigureAwait(false);
                 }
+            }
+
+            if (completion.ReportFinal && (string?)result["subtype"] == "success" &&
+                result["is_error"]?.Type == JTokenType.Boolean && (bool?)result["is_error"] == false &&
+                result["result"]?.Type == JTokenType.String && (string?)result["result"] is string text)
+            {
+                token.ThrowIfCancellationRequested();
+                var final = new FinalAnswerCompleted(text);
+                await sink.PublishAsync(final, token).ConfigureAwait(false);
             }
         }
 

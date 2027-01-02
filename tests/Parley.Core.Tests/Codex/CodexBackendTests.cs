@@ -1020,6 +1020,119 @@ public sealed class CodexBackendTests
         Assert.IsFalse(host.Events.Any(item => item is BackendEventReceived { Event: BackendNotice { Code: TurnInput.Notice } }));
     }
 
+    [TestMethod]
+    [DataRow("final", true, " exact final ")]
+    [DataRow("fallback", true, "last text")]
+    [DataRow("commentary", true, null)]
+    [DataRow("empty-final", true, null)]
+    [DataRow("malformed-final", true, null)]
+    [DataRow("duplicate", true, null)]
+    [DataRow("duplicate-type", true, null)]
+    [DataRow("identical-duplicate", true, " exact final ")]
+    [DataRow("partial", true, null)]
+    [DataRow("question", true, null)]
+    [DataRow("final", false, null)]
+    [DataRow("failed", true, null)]
+    public async Task ReportsOnlyConfirmedNativeCompletedAnswer(string scenario, bool report, string? expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn() with { ReportFinalAnswer = report };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[6]);
+        process.Send(lines[5]);
+        process.Send(lines[7]);
+        if (scenario != "partial")
+        {
+            var completed = new JsonObject
+            {
+                ["method"] = "item/completed",
+                ["params"] = new JsonObject
+                {
+                    ["threadId"] = "thread-example",
+                    ["turnId"] = "turn-example",
+                    ["item"] = new JsonObject { ["id"] = "text-1", ["type"] = "agentMessage", ["text"] = " exact final " }
+                }
+            };
+            if (scenario is not ("fallback" or "commentary" or "empty-final" or "malformed-final"))
+            {
+                completed["params"]!["item"]!["phase"] = "final_answer";
+            }
+            if (scenario == "question")
+            {
+                completed["params"]!["item"]!["questions"] = new JsonArray(new JsonObject { ["title"] = "Which option?" });
+            }
+            process.Send(completed.ToJsonString());
+            if (scenario is "duplicate" or "identical-duplicate" or "duplicate-type")
+            {
+                if (scenario == "duplicate")
+                {
+                    completed["params"]!["item"]!["text"] = "conflicting final";
+                }
+                else if (scenario == "duplicate-type")
+                {
+                    completed["params"]!["item"]!["type"] = "contextCompaction";
+                }
+                process.Send(completed.ToJsonString());
+            }
+            var second = new JsonObject
+            {
+                ["method"] = "item/completed",
+                ["params"] = new JsonObject
+                {
+                    ["threadId"] = "thread-example", ["turnId"] = "turn-example",
+                    ["item"] = new JsonObject { ["id"] = "text-2", ["type"] = "agentMessage", ["text"] = "last text" }
+                }
+            };
+            if (scenario != "fallback")
+            {
+                second["params"]!["item"]!["phase"] = scenario is "empty-final" or "malformed-final" ? "final_answer" : "commentary";
+            }
+            if (scenario == "empty-final")
+            {
+                second["params"]!["item"]!["text"] = "";
+            }
+            if (scenario == "malformed-final")
+            {
+                second["params"]!["item"]!.AsObject().Remove("text");
+            }
+            process.Send(second.ToJsonString());
+        }
+        process.Send("""{"method":"item/completed","params":{"threadId":"other-thread","turnId":"turn-example","item":{"id":"foreign","type":"agentMessage","phase":"final_answer","text":"foreign"}}}""");
+        process.Send("""{"method":"item/completed","params":{"threadId":"thread-example","turnId":"other-turn","item":{"id":"foreign-turn","type":"agentMessage","phase":"final_answer","text":"foreign turn"}}}""");
+        process.Send("""{"method":"item/completed","params":{"threadId":"thread-example","item":{"id":"unbound","type":"agentMessage","phase":"final_answer","text":"unbound"}}}""");
+        process.Send(scenario == "failed"
+            ? """{"method":"turn/completed","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"failed"}}}"""
+            : lines[15]);
+
+        var finished = await running.WaitAsync(token);
+
+        Assert.AreEqual(scenario == "failed" ? TurnStatus.Failed : TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        var answers = events.OfType<FinalAnswerCompleted>().Select(item => item.Text).ToArray();
+        CollectionAssert.AreEqual(expected is null ? Array.Empty<string>() : new[] { expected }, answers);
+        var visible = events.OfType<TextDelta>().Select(item => item.Text).ToArray();
+        if (scenario is "final" or "fallback" or "question" or "failed")
+        {
+            CollectionAssert.AreEqual(new[] { "Hello ", "world", "last text", "unbound" }, visible);
+        }
+        else if (scenario == "partial")
+        {
+            CollectionAssert.AreEqual(new[] { "Hello ", "world", "unbound" }, visible);
+        }
+        else
+        {
+            Assert.IsFalse(visible.Contains("foreign") || visible.Contains("foreign turn"));
+        }
+    }
+
     private static async Task OpenThreadAsync(CodexReplay process, string[] lines, CancellationToken token)
     {
         var replay = new OpeningReplay(process, lines);

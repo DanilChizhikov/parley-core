@@ -26,6 +26,39 @@ namespace Parley.Core.Claude
 
         internal JObject? LastResult { get; private set; }
 
+        // Native result metadata has stricter identity semantics than the legacy display boundary.
+        internal bool CorrelatesResult(JObject message)
+        {
+            var explicitlyMatched = false;
+            if (message["user_message_uuid"] is { Type: not JTokenType.Null } uuid)
+            {
+                if (_promptId is null || uuid.Type != JTokenType.String || (string?)uuid != _promptId)
+                {
+                    return false;
+                }
+                explicitlyMatched = true;
+            }
+
+            if (message["user_message_uuids"] is { Type: not JTokenType.Null } ids)
+            {
+                if (_promptId is null || ids is not JArray { Count: > 0 } values)
+                {
+                    return false;
+                }
+                foreach (var value in values)
+                {
+                    if (value.Type != JTokenType.String || (string?)value != _promptId)
+                    {
+                        return false;
+                    }
+                }
+                explicitlyMatched = true;
+            }
+
+            // A replay echo alone cannot attribute unrelated background output to this prompt.
+            return explicitlyMatched || message["origin"]?.Type is null or JTokenType.Null;
+        }
+
         internal bool Ends(JObject message)
         {
             switch ((string?)message["type"])
