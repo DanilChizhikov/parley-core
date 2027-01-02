@@ -20,6 +20,7 @@ namespace Parley.Core.Claude
         private readonly string? _promptId;
 
         internal bool CanReplay { get; private set; } = true;
+        internal bool HasMatchedResult { get; private set; }
         internal TurnInput? Input { get; init; }
         internal PermissionMode Mode => _bridge.Mode;
         internal bool RestartForBypass => _bypassReview != null;
@@ -65,7 +66,7 @@ namespace Parley.Core.Claude
                         wait = deadline - DateTime.UtcNow;
                         if (wait <= TimeSpan.Zero)
                         {
-                            return completed;
+                            return MatchedResult(completed);
                         }
                     }
                     var message = await _route.ReadAsync(wait, token).ConfigureAwait(false);
@@ -73,7 +74,7 @@ namespace Parley.Core.Claude
                     {
                         if (completed != null)
                         {
-                            return completed;
+                            return MatchedResult(completed);
                         }
                         continue;
                     }
@@ -121,7 +122,7 @@ namespace Parley.Core.Claude
                                 throw new AgentBackendException("claude_auth_required", "Claude authentication is required.");
                             }
 
-                            return message;
+                            return MatchedResult(message);
                         }
 
                         return _boundary.LastResult ?? ClaudeTurnBoundary.Synthetic;
@@ -174,6 +175,12 @@ namespace Parley.Core.Claude
                 Input?.Close();
                 await FinishAsync().ConfigureAwait(false);
             }
+        }
+
+        private JObject MatchedResult(JObject result)
+        {
+            HasMatchedResult = true;
+            return result;
         }
 
         internal async Task<bool> DrainAsync(TimeSpan timeout, CancellationToken token)

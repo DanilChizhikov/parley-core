@@ -11,6 +11,7 @@ namespace Parley.Core
         private readonly TurnPublication _publication;
         private readonly CancellationToken _turnCancellation;
         private readonly SemaphoreSlim _eventGate = new(1);
+        private FinalAnswerCompleted? _finalAnswer;
         private bool _finished;
         private bool _stalled;
         private readonly Stopwatch _silence = Stopwatch.StartNew();
@@ -40,6 +41,13 @@ namespace Parley.Core
             try
             {
                 EnsureActive();
+                if (message is FinalAnswerCompleted answer)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _finalAnswer = answer;
+                    return;
+                }
+
                 await RecordActivityAsync().ConfigureAwait(false);
                 var received = new BackendEventReceived(TurnId, message);
                 await _publication.PublishAsync(received).ConfigureAwait(false);
@@ -101,6 +109,14 @@ namespace Parley.Core
             try
             {
                 _finished = true;
+                var answer = _finalAnswer;
+                _finalAnswer = null;
+                if (result.Status == TurnStatus.Completed && answer is not null)
+                {
+                    var completed = new BackendEventReceived(TurnId, answer);
+                    await _publication.PublishAsync(completed).ConfigureAwait(false);
+                }
+
                 await _publication.PublishAsync(result).ConfigureAwait(false);
             }
             finally

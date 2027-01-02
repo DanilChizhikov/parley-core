@@ -135,7 +135,8 @@ namespace Parley.Core.Claude
                     var result = await turn.ReadAsync(cancellationToken).ConfigureAwait(false);
                     _mode = turn.Mode;
                     current.CloseRoute(route);
-                    var completion = (current, result, turn.RestartForBypass);
+                    var reportFinal = request.ReportFinalAnswer && turn.HasMatchedResult;
+                    var completion = (current, result, turn.RestartForBypass, reportFinal);
                     await CompleteAsync(completion, sink, cancellationToken).ConfigureAwait(false);
                     return;
                 }
@@ -197,7 +198,8 @@ namespace Parley.Core.Claude
                 var result = await turn.ReadAsync(token).ConfigureAwait(false);
                 _mode = turn.Mode;
                 conversation.CloseRoute(route);
-                var completion = (conversation, result, turn.RestartForBypass);
+                var reportFinal = request.ReportFinalAnswer && turn.HasMatchedResult;
+                var completion = (conversation, result, turn.RestartForBypass, reportFinal);
                 await CompleteAsync(completion, sink, token).ConfigureAwait(false);
             }
             catch (Exception error) when (token.IsCancellationRequested && error is not SessionPersistenceException)
@@ -217,7 +219,7 @@ namespace Parley.Core.Claude
             }
         }
 
-        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart) completion,
+        private async Task CompleteAsync((ClaudeConversation Conversation, JObject Result, bool Restart, bool ReportFinal) completion,
             IAgentSink sink, CancellationToken token)
         {
             var result = completion.Result;
@@ -249,6 +251,15 @@ namespace Parley.Core.Claude
                     var context = new ContextUsageReported(used, window);
                     await sink.PublishAsync(context, token).ConfigureAwait(false);
                 }
+            }
+
+            if (completion.ReportFinal && (string?)result["subtype"] == "success" &&
+                result["is_error"]?.Type == JTokenType.Boolean && (bool?)result["is_error"] == false &&
+                result["result"]?.Type == JTokenType.String && (string?)result["result"] is string text)
+            {
+                token.ThrowIfCancellationRequested();
+                var final = new FinalAnswerCompleted(text);
+                await sink.PublishAsync(final, token).ConfigureAwait(false);
             }
         }
 

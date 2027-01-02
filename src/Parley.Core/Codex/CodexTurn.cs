@@ -155,6 +155,13 @@ namespace Parley.Core.Codex
                     var pending = _sink.RequestApprovalAsync(approval, token).AsTask();
                     await CodexAwait.WithCancellationAsync(pending, token).ConfigureAwait(false);
                 }
+
+                if (Request?.ReportFinalAnswer == true && !_mapper.HasDeferredQuestions && _mapper.FinalAnswer is string text)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var final = new FinalAnswerCompleted(text);
+                    await _sink.PublishAsync(final, token).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -268,6 +275,13 @@ namespace Parley.Core.Codex
                     if (_policy is null || (string?)dispatch.Parameters["item"]?["type"] != "dynamicToolCall")
                     {
                         await _mapper.PublishAsync(dispatch.Method, dispatch.Parameters, scope.Token).ConfigureAwait(false);
+                        if (Request?.ReportFinalAnswer == true && dispatch.Method == "item/completed" &&
+                            _turnId is not null && dispatch.Parameters["turnId"]?.Type == JTokenType.String &&
+                            (string?)dispatch.Parameters["turnId"] == _turnId)
+                        {
+                            var item = dispatch.Parameters["item"] as JObject;
+                            _mapper.ObserveCompletedAnswer(item);
+                        }
                     }
 
                     return;

@@ -101,6 +101,46 @@ public sealed class AgentSessionTests
         await startAnotherTurn.Should().ThrowAsync<ObjectDisposedException>();
     }
 
+    [TestMethod]
+    [DataRow("completed", TurnStatus.Completed)]
+    [DataRow("cancelled", TurnStatus.Cancelled)]
+    [DataRow("failed", TurnStatus.Failed)]
+    public async Task FinalAnswerIsPublishedOnlyWithCompletedTurn(string scenario, TurnStatus status)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var backend = new TestBackend(async (sink, token) =>
+        {
+            var answer = new FinalAnswerCompleted("answer");
+            await sink.PublishAsync(answer, token);
+            if (scenario == "cancelled")
+            {
+                cancellation.Cancel();
+            }
+            else if (scenario == "failed")
+            {
+                throw new AgentBackendException("test_failure", "fixture failed");
+            }
+        });
+        var host = new RecordingHost();
+        await using var session = new AgentSession(backend, host);
+        var request = Request with { ReportFinalAnswer = true };
+
+        var result = await session.RunTurnAsync(request, cancellation.Token);
+
+        result.Status.Should().Be(status);
+        var answers = host.Events.OfType<BackendEventReceived>().Where(item => item.Event is FinalAnswerCompleted);
+        if (scenario == "completed")
+        {
+            answers.Should().ContainSingle();
+            host.Events[^2].Should().Be(new BackendEventReceived(result.TurnId, new FinalAnswerCompleted("answer")));
+        }
+        else
+        {
+            answers.Should().BeEmpty();
+        }
+        host.Events[^1].Should().Be(result);
+    }
+
     private sealed class TestBackend(Func<IAgentSink, CancellationToken, Task> run) : IAgentBackend
     {
         public int DisposeCount { get; private set; }

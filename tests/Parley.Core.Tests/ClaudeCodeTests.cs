@@ -12,6 +12,91 @@ namespace Parley.Core.Tests;
 public sealed class ClaudeCodeTests
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ReportsNativeFinalResultWithoutRepeatingVisibleDeltas(bool report)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = report };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        events.OfType<TextDelta>().Select(item => item.Text).Should().Equal("Before approval. ");
+        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should()
+            .Equal(report ? new[] { "Before approval." } : Array.Empty<string>());
+        if (report)
+        {
+            host.Events[^2].Should().Be(new BackendEventReceived(finished.TurnId, new FinalAnswerCompleted("Before approval.")));
+        }
+    }
+
+    [TestMethod]
+    [DataRow("missing", TurnStatus.Completed)]
+    [DataRow("failure", TurnStatus.Failed)]
+    [DataRow("unrelated", TurnStatus.Completed)]
+    [DataRow("missing-success-flag", TurnStatus.Completed)]
+    public async Task DoesNotReportUnconfirmedNativeFinalResult(string scenario, TurnStatus status)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var process = new RecoveryProcess(null, output =>
+        {
+            output.Send("""{"type":"assistant","message":{"content":[{"type":"text","text":"progress"}]}}""");
+            var terminal = new JObject
+            {
+                ["type"] = "result",
+                ["subtype"] = "success",
+                ["is_error"] = false,
+                ["result"] = "do not report this"
+            };
+            if (scenario == "missing")
+            {
+                terminal.Remove("result");
+            }
+            else if (scenario == "missing-success-flag")
+            {
+                terminal.Remove("is_error");
+            }
+            else if (scenario == "failure")
+            {
+                terminal["is_error"] = true;
+            }
+            else if (scenario == "unrelated")
+            {
+                terminal["origin"] = "task-notification";
+            }
+            var json = terminal.ToString(Newtonsoft.Json.Formatting.None);
+            output.Send(json);
+            if (scenario == "unrelated")
+            {
+                output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+            }
+        });
+        var runner = Substitute.For<IProcessRunner>();
+        runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
+            .Returns(ValueTask.FromResult<IRunningProcess>(process));
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context) { ReportFinalAnswer = true };
+
+        var finished = await session.RunTurnAsync(request, deadline.Token);
+
+        Assert.AreEqual(status, finished.Status);
+        host.Events.OfType<BackendEventReceived>().Select(item => item.Event)
+            .OfType<FinalAnswerCompleted>().Should().BeEmpty();
+    }
+
+    [TestMethod]
     [DataRow("2.1.283", false)]
     [DataRow("2.1.284", true)]
     [DataRow(null, false)]

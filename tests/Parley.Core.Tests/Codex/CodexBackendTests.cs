@@ -1020,6 +1020,71 @@ public sealed class CodexBackendTests
         Assert.IsFalse(host.Events.Any(item => item is BackendEventReceived { Event: BackendNotice { Code: TurnInput.Notice } }));
     }
 
+    [TestMethod]
+    [DataRow("final", true, " exact final ")]
+    [DataRow("fallback", true, "last text")]
+    [DataRow("partial", true, null)]
+    [DataRow("question", true, null)]
+    [DataRow("final", false, null)]
+    [DataRow("failed", true, null)]
+    public async Task ReportsOnlyConfirmedNativeCompletedAnswer(string scenario, bool report, string? expected)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        var process = new CodexReplay();
+        var lines = CodexReplay.Load("turn");
+        var host = new TurnHost();
+        await using var session = CreateSession(process, host);
+        var request = Turn() with { ReportFinalAnswer = report };
+        var running = session.RunTurnAsync(request, token);
+        await OpenThreadAsync(process, lines, token);
+        await ExpectMethodAsync(process, "turn/start", token);
+        process.Send(lines[3]);
+        process.Send(lines[6]);
+        process.Send(lines[5]);
+        process.Send(lines[7]);
+        if (scenario != "partial")
+        {
+            var completed = new JsonObject
+            {
+                ["method"] = "item/completed",
+                ["params"] = new JsonObject
+                {
+                    ["threadId"] = "thread-example",
+                    ["turnId"] = "turn-example",
+                    ["item"] = new JsonObject { ["id"] = "text-1", ["type"] = "agentMessage", ["text"] = " exact final " }
+                }
+            };
+            if (scenario != "fallback")
+            {
+                completed["params"]!["item"]!["phase"] = "final_answer";
+            }
+            if (scenario == "question")
+            {
+                completed["params"]!["item"]!["questions"] = new JsonArray(new JsonObject { ["title"] = "Which option?" });
+            }
+            process.Send(completed.ToJsonString());
+            process.Send("""{"method":"item/completed","params":{"threadId":"thread-example","turnId":"turn-example","item":{"id":"text-2","type":"agentMessage","phase":"commentary","text":"last text"}}}""");
+        }
+        process.Send("""{"method":"item/completed","params":{"threadId":"other-thread","turnId":"turn-example","item":{"id":"foreign","type":"agentMessage","phase":"final_answer","text":"foreign"}}}""");
+        process.Send("""{"method":"item/completed","params":{"threadId":"thread-example","turnId":"other-turn","item":{"id":"foreign-turn","type":"agentMessage","phase":"final_answer","text":"foreign turn"}}}""");
+        process.Send("""{"method":"item/completed","params":{"threadId":"thread-example","item":{"id":"unbound","type":"agentMessage","phase":"final_answer","text":"unbound"}}}""");
+        process.Send(scenario == "failed"
+            ? """{"method":"turn/completed","params":{"threadId":"thread-example","turn":{"id":"turn-example","status":"failed"}}}"""
+            : lines[15]);
+
+        var finished = await running.WaitAsync(token);
+
+        Assert.AreEqual(scenario == "failed" ? TurnStatus.Failed : TurnStatus.Completed, finished.Status);
+        var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
+        var answers = events.OfType<FinalAnswerCompleted>().Select(item => item.Text).ToArray();
+        CollectionAssert.AreEqual(expected is null ? Array.Empty<string>() : new[] { expected }, answers);
+        var visible = events.OfType<TextDelta>().Select(item => item.Text).ToArray();
+        CollectionAssert.AreEqual(scenario == "partial"
+            ? new[] { "Hello ", "world", "unbound" }
+            : new[] { "Hello ", "world", "last text", "unbound" }, visible);
+    }
+
     private static async Task OpenThreadAsync(CodexReplay process, string[] lines, CancellationToken token)
     {
         var replay = new OpeningReplay(process, lines);

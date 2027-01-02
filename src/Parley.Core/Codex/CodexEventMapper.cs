@@ -19,7 +19,13 @@ namespace Parley.Core.Codex
 
         internal bool HasDeferredQuestions { get; private set; }
 
+        internal string? FinalAnswer => _hasAnswerQuestion
+            ? null : string.IsNullOrEmpty(_finalText) ? _lastCompletedText : _finalText;
+
         private JToken? _usageTotal;
+        private string? _lastCompletedText;
+        private string? _finalText;
+        private bool _hasAnswerQuestion;
 
         public CodexEventMapper(IAgentSink sink)
         {
@@ -87,6 +93,27 @@ namespace Parley.Core.Codex
             if (message is not null)
             {
                 await _sink.PublishAsync(message, token).ConfigureAwait(false);
+            }
+        }
+
+        internal void ObserveCompletedAnswer(JObject? item)
+        {
+            if (item is null || item["type"]?.Type != JTokenType.String || (string?)item["type"] != "agentMessage" ||
+                item["id"]?.Type != JTokenType.String || string.IsNullOrEmpty((string?)item["id"]))
+            {
+                return;
+            }
+
+            if (item["questions"] is JArray { Count: > 0 })
+            {
+                _hasAnswerQuestion = true;
+                return;
+            }
+
+            _lastCompletedText = item["text"]?.Type == JTokenType.String ? (string?)item["text"] : null;
+            if (item["phase"]?.Type == JTokenType.String && (string?)item["phase"] == "final_answer")
+            {
+                _finalText = _lastCompletedText;
             }
         }
 
