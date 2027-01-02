@@ -156,6 +156,12 @@ namespace Parley.Core.Claude
                 call = call with { ArgumentsJson = approvedJson };
             }
 
+            if (_binding.Host is IClaudeToolResultBridge typed)
+            {
+                var outcome = await typed.InvokeWithResultAsync(call, token).ConfigureAwait(false);
+                return Result(outcome.Text, outcome.IsError);
+            }
+
             var result = await _binding.Host!.InvokeAsync(call, token).ConfigureAwait(false);
             return Result(result, false);
         }

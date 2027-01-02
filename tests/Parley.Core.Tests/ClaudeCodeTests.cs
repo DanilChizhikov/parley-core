@@ -838,6 +838,55 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow("success", false, 1)]
+    [DataRow("error", true, 1)]
+    [DataRow("denied", true, 0)]
+    [DataRow("plan", true, 0)]
+    [DataRow("unknown", true, 0)]
+    [DataRow("legacy", false, 1)]
+    public async Task TypedHostToolResultUsesExistingRegistrationAndApproval(string scenario, bool isError, int invocations)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        runner.Process.CheckToolPolicy = true;
+        runner.Process.InspectCatalog = true;
+        var approved = scenario != "denied";
+        var host = new ReplayHost { Decision = new ApprovalDecision(approved, """{"approved":true}""") };
+        var typed = new TypedReplayToolBridge(scenario == "unknown" ? "other" : "test", scenario == "error");
+        var legacy = new ReplayToolBridge();
+        var options = new ClaudeOptions("claude") { ToolBridge = scenario == "legacy" ? legacy : typed };
+        var backend = new ClaudeCodeBackend(runner, options);
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var mode = scenario == "plan" ? PermissionMode.Plan : PermissionMode.Manual;
+        var request = new TurnRequest("hello", context, mode);
+
+        var result = await session.RunTurnAsync(request, deadline.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        runner.Process.McpWasError.Should().Be(isError);
+        var expectedText = scenario switch
+        {
+            "legacy" => "Tool result.",
+            "denied" => "Host tool access denied.",
+            "plan" => "Host tools are disabled in Plan mode.",
+            "unknown" => "Unknown host tool.",
+            _ => "Typed result."
+        };
+        runner.Process.McpText.Should().Be(expectedText);
+        legacy.Invocations.Should().Be(scenario == "legacy" ? invocations : 0);
+        typed.Invocations.Should().Be(scenario == "legacy" ? 0 : invocations);
+        typed.StringInvocations.Should().Be(0);
+        if (typed.Invocations != 0)
+        {
+            typed.Call!.Name.Should().Be("test");
+            typed.Call.ArgumentsJson.Should().Be("""{"approved":true}""");
+        }
+        var shouldRequest = scenario is not ("plan" or "unknown");
+        host.Events.OfType<ApprovalRequested>().Count(item => item.Call.Name == "test").Should().Be(shouldRequest ? 1 : 0);
+    }
+
+    [TestMethod]
     [DataRow(ToolEffect.Read, false)]
     [DataRow(ToolEffect.Edit, true)]
     public async Task GovernedMcpDispatchesThroughRegistryAndDeniesNativeTools(ToolEffect effect, bool denied)
@@ -1266,6 +1315,32 @@ public sealed class ClaudeCodeTests
         }
     }
 
+    private sealed class TypedReplayToolBridge(string name, bool isError) : IClaudeToolResultBridge
+    {
+        public IReadOnlyList<ClaudeHostTool> Tools { get; } =
+            [new ClaudeHostTool(name, "Run a replay tool.", """{"type":"object"}""")];
+
+        public int Invocations { get; private set; }
+
+        public int StringInvocations { get; private set; }
+
+        public ToolCall? Call { get; private set; }
+
+        public ValueTask<string> InvokeAsync(ToolCall call, CancellationToken cancellationToken)
+        {
+            StringInvocations++;
+            throw new InvalidOperationException("The typed invocation must be preferred.");
+        }
+
+        public ValueTask<ClaudeHostToolResult> InvokeWithResultAsync(ToolCall call, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Invocations++;
+            Call = call;
+            return ValueTask.FromResult(new ClaudeHostToolResult("Typed result.", isError));
+        }
+    }
+
     private sealed class ReplaySecretStore : ISecretStore
     {
         public string? Key { get; private set; }
@@ -1359,6 +1434,8 @@ public sealed class ClaudeCodeTests
         public JArray? Catalog { get; private set; }
 
         public bool? McpWasError { get; private set; }
+
+        public string? McpText { get; private set; }
 
         public string? Permission { get; private set; }
 
@@ -1490,7 +1567,9 @@ public sealed class ClaudeCodeTests
             }
             else if ((string?)command["response"]?["request_id"] == "mcp")
             {
-                McpWasError = (bool?)command["response"]?["response"]?["mcp_response"]?["result"]?["isError"];
+                var result = command["response"]?["response"]?["mcp_response"]?["result"];
+                McpWasError = (bool?)result?["isError"];
+                McpText = (string?)result?["content"]?[0]?["text"];
                 if (ApprovePlanThenTool)
                 {
                     _output.Send("""{"type":"result","subtype":"success","session_id":"replay"}""");
