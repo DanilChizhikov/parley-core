@@ -52,12 +52,13 @@ namespace Parley.Core.Claude
         {
             JObject? completed = null;
             var completedMatches = false;
+            var ignoredForeignResult = false;
             DateTime deadline = default;
             try
             {
                 while (true)
                 {
-                    var controlOnly = _route.Continuation && !_boundary.HasOutput;
+                    var controlOnly = _route.Continuation && !_boundary.HasOutput && !ignoredForeignResult;
                     if (controlOnly && AllControlsAnswered())
                     {
                         return ClaudeTurnBoundary.Synthetic;
@@ -82,6 +83,28 @@ namespace Parley.Core.Claude
                         continue;
                     }
 
+                    var isResult = (string?)message["type"] == "result";
+                    var matches = !ReportFinalAnswer || (isResult && _boundary.CorrelatesResult(message) && SessionMatches(message));
+                    if (ReportFinalAnswer && isResult && !matches)
+                    {
+                        // An unrelated result cannot settle this prompt or acknowledge its queued input.
+                        ignoredForeignResult = true;
+                        CanReplay = false;
+                        continue;
+                    }
+
+                    if (ignoredForeignResult && (string?)message["type"] == "system" &&
+                        (string?)message["subtype"] == "session_state_changed" && (string?)message["state"] == "idle")
+                    {
+                        // Idle following a foreign result does not prove the current turn completed.
+                        continue;
+                    }
+
+                    if (isResult)
+                    {
+                        ignoredForeignResult = false;
+                    }
+
                     if (Input != null && message["isReplay"]?.Type == JTokenType.Boolean)
                     {
                         ConfirmInput((string?)message["uuid"], token);
@@ -100,8 +123,6 @@ namespace Parley.Core.Claude
                         completed = null;
                     }
 
-                    var isResult = (string?)message["type"] == "result";
-                    var matches = !ReportFinalAnswer || (isResult && _boundary.CorrelatesResult(message) && SessionMatches(message));
                     if (ReportFinalAnswer)
                     {
                         var canEstablishSession = isResult ? matches :
@@ -111,7 +132,7 @@ namespace Parley.Core.Claude
                         message = CorrelateSession(message, canEstablishSession);
                     }
 
-                    if (_boundary.Ends(message))
+                    if (_boundary.Ends(message) || (ReportFinalAnswer && isResult && matches))
                     {
                         if (Input?.PendingId is { } pendingId && (string?)message["type"] == "result" &&
                             (bool?)message["is_error"] != true && completed == null)

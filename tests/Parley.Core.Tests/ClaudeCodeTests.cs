@@ -41,7 +41,7 @@ public sealed class ClaudeCodeTests
     [TestMethod]
     [DataRow("missing", TurnStatus.Completed)]
     [DataRow("failure", TurnStatus.Failed)]
-    [DataRow("unrelated", TurnStatus.Completed)]
+    [DataRow("unrelated", TurnStatus.Failed)]
     [DataRow("missing-success-flag", TurnStatus.Completed)]
     public async Task DoesNotReportUnconfirmedNativeFinalResult(string scenario, TurnStatus status)
     {
@@ -77,6 +77,7 @@ public sealed class ClaudeCodeTests
             if (scenario == "unrelated")
             {
                 output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+                output.Complete();
             }
         });
         var runner = Substitute.For<IProcessRunner>();
@@ -92,6 +93,10 @@ public sealed class ClaudeCodeTests
         var finished = await session.RunTurnAsync(request, deadline.Token);
 
         Assert.AreEqual(status, finished.Status);
+        if (scenario == "unrelated")
+        {
+            Assert.AreEqual("claude_process_exited", finished.ErrorCode);
+        }
         host.Events.OfType<BackendEventReceived>().Select(item => item.Event)
             .OfType<FinalAnswerCompleted>().Should().BeEmpty();
     }
@@ -104,6 +109,7 @@ public sealed class ClaudeCodeTests
     [DataRow("foreign-session", false)]
     [DataRow("exact", true)]
     [DataRow("exact-origin", true)]
+    [DataRow("exact-origin-before-echo", true)]
     public async Task FinalResultRequiresIndependentPromptAndSessionCorrelation(string scenario, bool expected)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -114,7 +120,10 @@ public sealed class ClaudeCodeTests
         {
             var id = (string)process!.UserMessages[^1]["uuid"]!;
             output.Send($$$"""{"type":"system","subtype":"init","session_id":"{{{sessionId}}}"}""");
-            output.Send($$$"""{"type":"user","isReplay":true,"uuid":"{{{id}}}"}""");
+            if (scenario != "exact-origin-before-echo")
+            {
+                output.Send($$$"""{"type":"user","isReplay":true,"uuid":"{{{id}}}"}""");
+            }
             var terminal = new JObject
             {
                 ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
@@ -141,6 +150,7 @@ public sealed class ClaudeCodeTests
                     terminal["session_id"] = foreignId;
                     break;
                 case "exact-origin":
+                case "exact-origin-before-echo":
                     terminal["origin"] = "task-notification";
                     terminal["user_message_uuid"] = id;
                     break;
@@ -149,7 +159,22 @@ public sealed class ClaudeCodeTests
                     terminal["user_message_uuids"] = new JArray(id);
                     break;
             }
-            output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+            if (!expected)
+            {
+                terminal["result"] = "unrelated result";
+                output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+                output.Send("""{"type":"system","subtype":"session_state_changed","state":"idle"}""");
+                var current = new JObject
+                {
+                    ["type"] = "result", ["subtype"] = "success", ["is_error"] = false,
+                    ["result"] = "native final", ["session_id"] = sessionId, ["user_message_uuid"] = id
+                };
+                output.Send(current.ToString(Newtonsoft.Json.Formatting.None));
+            }
+            else
+            {
+                output.Send(terminal.ToString(Newtonsoft.Json.Formatting.None));
+            }
         });
         var runner = Substitute.For<IProcessRunner>();
         runner.StartAsync(Arg.Any<ProcessRequest>(), Arg.Any<CancellationToken>())
@@ -164,8 +189,8 @@ public sealed class ClaudeCodeTests
 
         Assert.AreEqual(TurnStatus.Completed, finished.Status);
         var events = host.Events.OfType<BackendEventReceived>().Select(item => item.Event).ToArray();
-        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should()
-            .Equal(expected ? new[] { "native final" } : Array.Empty<string>());
+        events.OfType<FinalAnswerCompleted>().Select(item => item.Text).Should().Equal("native final");
+        events.OfType<TextDelta>().Select(item => item.Text).Should().NotContain("unrelated result");
         events.OfType<BackendSessionStarted>().Should().ContainSingle().Which.BackendSessionId.Should().Be(sessionId);
         var next = await session.RunTurnAsync(request, deadline.Token);
         Assert.AreEqual(TurnStatus.Completed, next.Status);
