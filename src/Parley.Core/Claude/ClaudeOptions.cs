@@ -28,5 +28,13 @@ namespace Parley.Core.Claude
         public bool DisableSlashCommands { get; init; } = true;
 
         public bool AllowMissingSessionFallback { get; init; } = true;
+
+        public string? SessionName { get; init; }
+
+        public string? AppendSystemPrompt { get; init; }
+
+        public bool DisableBackgroundTasks { get; init; }
+
+        public bool DisableCron { get; init; }
     }
 }

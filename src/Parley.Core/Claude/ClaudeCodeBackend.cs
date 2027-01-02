@@ -12,6 +12,9 @@ namespace Parley.Core.Claude
     {
         public const string PlanRestartNotice = "claude_plan_restart";
 
+        private const int MaxSessionNameLength = 512;
+        private const int MaxSystemPromptLength = 32_768;
+
         private static readonly Version UltracodeToggleVersion = new Version(2, 1, 284);
         private readonly IProcessRunner _processRunner;
         private readonly ClaudeOptions _options;
@@ -28,6 +31,12 @@ namespace Parley.Core.Claude
         {
             _processRunner = processRunner ?? throw new ArgumentNullException(nameof(processRunner));
             _options = options ?? throw new ArgumentNullException(nameof(options));
+            if (IsInvalidHostText(_options.SessionName, MaxSessionNameLength) ||
+                _options.SessionName?.Any(char.IsControl) == true ||
+                IsInvalidHostText(_options.AppendSystemPrompt, MaxSystemPromptLength))
+            {
+                throw new ArgumentException("Invalid Claude host session name or system prompt.", nameof(options));
+            }
             _secrets = secrets;
         }
 
@@ -407,6 +416,14 @@ namespace Parley.Core.Claude
             }
 
             environment["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] = "1";
+            if (_options.DisableBackgroundTasks)
+            {
+                environment["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1";
+            }
+            if (_options.DisableCron)
+            {
+                environment["CLAUDE_CODE_DISABLE_CRON"] = "1";
+            }
             request = request.WithEnvironment(environment);
             var running = turn.Mode == PermissionMode.FullAuto
                 ? await ((IGovernedClaudeRunner)_processRunner).StartGovernedAsync(request, token).ConfigureAwait(false)
@@ -459,6 +476,8 @@ namespace Parley.Core.Claude
                 arguments.Add($"--session-id={turn.Session.Id:D}");
             }
 
+            AddOption(arguments, "--name", _options.SessionName);
+            AddOption(arguments, "--append-system-prompt", _options.AppendSystemPrompt);
             AddOption(arguments, "--model", _options.Model);
             AddOption(arguments, "--effort", _options.Effort);
             var toolNames = UsesNativeTools(turn) ? _options.ToolNames : string.Empty;
@@ -470,6 +489,9 @@ namespace Parley.Core.Claude
 
             return arguments;
         }
+
+        private static bool IsInvalidHostText(string? value, int maxLength) =>
+            value is not null && (string.IsNullOrWhiteSpace(value) || value.Length > maxLength || value.IndexOf('\0') >= 0);
 
         private static void AddOption(List<string> arguments, string name, string? value)
         {
