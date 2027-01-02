@@ -63,6 +63,98 @@ public sealed class ClaudeCodeTests
     }
 
     [TestMethod]
+    [DataRow(false, false)]
+    [DataRow(true, false)]
+    [DataRow(false, true)]
+    [DataRow(true, true)]
+    public async Task LaunchUsesOnlyExplicitHostOptionsWithoutChangingPolicy(bool disableBackgroundTasks, bool disableCron)
+    {
+        const string title = "Daily review --allow-dangerously-skip-permissions";
+        const string prompt = "First line.\nSecond line with \"quoted\" instructions.";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude")
+        {
+            SessionName = title,
+            AppendSystemPrompt = prompt,
+            DisableBackgroundTasks = disableBackgroundTasks,
+            DisableCron = disableCron
+        };
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        var launch = runner.Request!;
+        launch.Arguments.Should().ContainSingle(arg => arg == "--name=" + title);
+        launch.Arguments.Should().ContainSingle(arg => arg == "--append-system-prompt=" + prompt);
+        launch.Arguments.Should().NotContain("--allow-dangerously-skip-permissions");
+        launch.Arguments.Should().Contain("--strict-mcp-config");
+        var sources = Array.IndexOf(launch.Arguments.ToArray(), "--setting-sources");
+        sources.Should().BeGreaterThanOrEqualTo(0);
+        launch.Arguments[sources + 1].Should().BeEmpty();
+        var argument = launch.Arguments.Single(arg => arg.StartsWith("--settings=", StringComparison.Ordinal));
+        var settings = JObject.Parse(argument["--settings=".Length..]);
+        settings["disableAllHooks"]!.Value<bool>().Should().BeTrue();
+        launch.Environment.ContainsKey("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS").Should().Be(disableBackgroundTasks);
+        launch.Environment.ContainsKey("CLAUDE_CODE_DISABLE_CRON").Should().Be(disableCron);
+        if (disableBackgroundTasks)
+        {
+            launch.Environment["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"].Should().Be("1");
+        }
+        if (disableCron)
+        {
+            launch.Environment["CLAUDE_CODE_DISABLE_CRON"].Should().Be("1");
+        }
+    }
+
+    [TestMethod]
+    public async Task DefaultHostOptionsDoNotChangeLaunch()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var runner = new ReplayRunner();
+        var options = new ClaudeOptions("claude");
+        var backend = new ClaudeCodeBackend(runner, options);
+        var host = new ReplayHost();
+        await using var session = new AgentSession(backend, host);
+        var context = new SessionContext(Guid.NewGuid(), "/project");
+        var request = new TurnRequest("hello", context);
+
+        var result = await session.RunTurnAsync(request, timeout.Token);
+
+        result.Status.Should().Be(TurnStatus.Completed);
+        var launch = runner.Request!;
+        launch.Arguments.Should().NotContain(arg => arg.StartsWith("--name=", StringComparison.Ordinal));
+        launch.Arguments.Should().NotContain(arg => arg.StartsWith("--append-system-prompt=", StringComparison.Ordinal));
+        launch.Environment.Should().NotContainKey("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS");
+        launch.Environment.Should().NotContainKey("CLAUDE_CODE_DISABLE_CRON");
+    }
+
+    [TestMethod]
+    public void InvalidHostTextIsRejectedBeforeLaunch()
+    {
+        var runner = new ReplayRunner();
+        var invalid = new[]
+        {
+            new ClaudeOptions("claude") { SessionName = "name\nother" },
+            new ClaudeOptions("claude") { SessionName = new string('x', 513) },
+            new ClaudeOptions("claude") { AppendSystemPrompt = "bad\0text" },
+            new ClaudeOptions("claude") { AppendSystemPrompt = new string('x', 32769) },
+        };
+        for (var i = 0; i < invalid.Length; i++)
+        {
+            var options = invalid[i];
+            Action create = () => _ = new ClaudeCodeBackend(runner, options);
+            create.Should().Throw<ArgumentException>();
+        }
+        runner.Starts.Should().Be(0);
+    }
+
+    [TestMethod]
     public async Task ReadsNativeModelsWithoutSendingAPrompt()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
